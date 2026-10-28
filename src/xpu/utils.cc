@@ -53,14 +53,25 @@ namespace ctranslate2 {
 
       // CT2_XPU_BACKEND picks the runtime the kernels are submitted through: "opencl"
       // (the default) or "level_zero". Level Zero is ~15% faster, but on an Arc A770
-      // that is also compositing a desktop - a monitor on it, a Parsec session streaming
-      // it - some of its decodes silently go wrong, several in every five minutes: a
-      // beam steered into a repetition loop or a different transcript, with no error
-      // anywhere. The same binary through OpenCL, on the same card under the same load,
-      // has been clean, and no Level Zero setting tried changed it (copy engine,
-      // immediate or driver in-order command lists, the v2 adapter). A wrong transcript
-      // nobody notices is worse than a slower one, so OpenCL is the default; a card that
-      // drives no display is fine on Level Zero.
+      // (driver 32.0.101.9034, natively and under WSL) some of its decodes silently go
+      // wrong while the card's media engine is busy - hardware video decode or encode,
+      // such as ffmpeg, a Discord stream or a Parsec session streaming the card. The
+      // result is a beam steered into a repetition loop or a different transcript, with
+      // no error anywhere, about one decode in 9 to 15 under a video decode. Compositing
+      // and 3d work alone (a desktop, a game, OBS capture) did not trigger it, and the
+      // same binary through OpenCL, on the same card under the same load, was clean
+      // (0 of 112 against 13 of 110). A card that drives no display is at lower risk but
+      // went wrong once under heavy decoding too.
+      //
+      // Most Level Zero settings tried changed nothing: the copy engine, immediate or
+      // driver in-order command lists, the v2 adapter, and the allocator's REUSE_FIFO
+      // order. CT2_XPU_SYNC=1 avoided it in a short test (0 of 32), and SYNC_ON_REUSE left
+      // 1 of 42, but at 4.5x and 3.3x the decode time, slower than OpenCL. Whether those
+      // fill in missing synchronization or only change the timing is not known. Where it
+      // goes wrong is not known either: the encoder showed no error in 1179 bit-exact
+      // comparisons that alternated two inputs, against 6 wrong in 58 decodes in the same
+      // runs, but a decode launches far more kernels. A wrong transcript nobody notices
+      // is worse than a slower one, so OpenCL is the default.
       const std::string backend = read_string_from_env("CT2_XPU_BACKEND", "opencl");
       if (backend != "opencl" && backend != "level_zero")
         throw std::invalid_argument("Invalid CT2_XPU_BACKEND: " + backend

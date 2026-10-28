@@ -101,6 +101,6 @@ Select the SYCL backend used to run on Intel GPUs (`device="xpu"`):
 * `opencl` (default)
 * `level_zero`
 
-Level Zero is about 15% faster, but on an Intel Arc GPU that is also compositing a desktop (a monitor connected to it, or a remote desktop session streaming it) some decodes have been observed to silently produce wrong output. Use `level_zero` only on a GPU that drives no display.
+Level Zero is about 15% faster, but on an Intel Arc (Alchemist) GPU some of its decodes have been observed to silently produce wrong output while the same GPU is hardware decoding or encoding video. Each wrong decode is a beam stuck in a repetition loop or a different transcript, with no error reported. This was seen with ffmpeg, a Discord stream and a Parsec session streaming that GPU, and video playing in a browser very likely counts too. With a video decoding on the same GPU, about one decode in 9 to 15 went wrong. A desktop, a game or screen capture without video decoding or encoding did not trigger it, and `opencl` on the same GPU under the same load produced no wrong decodes. A GPU that drives no display is at lower risk, but went wrong once under heavy video decoding as well. No Level Zero setting found avoids this at a usable speed, so use `level_zero` only when nothing else uses the GPU's video engine.
 
 Device indices follow Level Zero's numbering with either backend, so `device_index` refers to the same GPU as in `torch.xpu`.
