@@ -3,7 +3,7 @@
 PyTorch's XPU build ships its own copy of the Intel runtime, and Windows binds
 imports by base name to whichever module is already loaded. If torch is imported
 first - whisperx/__main__.py does exactly that - then ctranslate2.dll binds to
-torch's sycl8.dll. When that copy is older than the one CTranslate2 was built
+torch's sycl9.dll. When that copy is older than the one CTranslate2 was built
 against it lacks some of the SYCL runtime's internal entry points, and the load
 fails with ERROR_PROC_NOT_FOUND (WinError 127).
 
@@ -12,7 +12,7 @@ first. The direction is safe: a newer SYCL runtime exports a superset, so the on
 copy serves both CTranslate2 and torch. It is not safe the other way round, which
 is why this cannot be left to import order.
 
-The whole bundled set is loaded, not just sycl8.dll. Checking exported symbols
+The whole bundled set is loaded, not just the SYCL runtime. Checking exported symbols
 suggests the other Intel libraries are interchangeable with the copies torch
 ships, but they are not: the SYCL runtime, its Unified Runtime loader and adapters,
 and oneMKL are coupled at runtime, and a process that mixes 2025.1 and 2025.3
@@ -43,7 +43,8 @@ def _load_runtime():
     import glob
 
     package_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ctranslate2")
-    if not os.path.isfile(os.path.join(package_dir, "sycl8.dll")):
+    # Any version: the runtime's file name changes with it (sycl8.dll, sycl9.dll).
+    if not glob.glob(os.path.join(package_dir, "sycl[0-9]*.dll")):
         return  # A build without the SYCL backend, or the runtime is not bundled.
 
     try:
