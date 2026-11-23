@@ -7,6 +7,7 @@
 
 #include "ctranslate2/ops/ops.h"
 #include "dispatch.h"
+#include "fault_recovery.h"
 
 namespace ctranslate2 {
 
@@ -490,6 +491,8 @@ namespace ctranslate2 {
                                         return_prefix,
                                         use_hard_prefix ? prefix_ids : nullptr);
 
+    fault_recovery::StepCheck step_check(device, "beam search");
+
     for (dim_t step = 0; step < max_step; ++step) {
       const bool is_expanded = (!expand_after_first_step || step > 0);
 
@@ -558,8 +561,10 @@ namespace ctranslate2 {
       // Flatten the probs into a list of candidates.
       log_probs.reshape({cur_batch_size, -1});
 
-      // TopK candidates.
+      // TopK candidates. The sampler waits for its results, and the check is read after.
+      step_check.enqueue(step, log_probs);
       sampler(log_probs, topk_ids, topk_scores, num_candidates);
+      step_check.collect(&batch_offset);
 
       // Unflatten the ids.
       StorageView gather_indices = unflatten_ids(topk_ids, _beam_size, vocabulary_size, is_expanded);
@@ -841,6 +846,8 @@ namespace ctranslate2 {
 
     const dim_t max_step = get_max_step(max_length, return_prefix, prefix_ids);
 
+    fault_recovery::StepCheck step_check(device, "greedy search");
+
     for (dim_t step = 0; step < max_step; ++step) {
       convert_to_original_word_ids(decoder, sample_from);
       decoder(start_step + step,
@@ -877,7 +884,9 @@ namespace ctranslate2 {
         ops::LogSoftMax()(logits);
       log_probs.shallow_copy(logits);
 
+      step_check.enqueue(step, log_probs);
       sampler(log_probs, best_ids, best_probs);
+      step_check.collect(&batch_offset);
       if (prefix_ids)
         update_sample_with_prefix(step, best_ids, best_probs, *prefix_ids, end_ids, batch_offset);
       if (attention_step_device)

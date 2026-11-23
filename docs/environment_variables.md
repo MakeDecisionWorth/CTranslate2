@@ -104,3 +104,17 @@ Select the SYCL backend used to run on Intel GPUs (`device="xpu"`):
 Level Zero is about 15% faster, but on an Intel Arc (Alchemist) GPU some of its decodes have been observed to silently produce wrong output while the same GPU is hardware decoding or encoding video. Each wrong decode is a beam stuck in a repetition loop or a different transcript, with no error reported. This was seen with ffmpeg, a Discord stream and a Parsec session streaming that GPU, and video playing in a browser very likely counts too. With a video decoding on the same GPU, about one decode in 9 to 15 went wrong. A desktop, a game or screen capture without video decoding or encoding did not trigger it, and `opencl` on the same GPU under the same load produced no wrong decodes. A GPU that drives no display is at lower risk, but went wrong once under heavy video decoding as well. No Level Zero setting found avoids this at a usable speed, so use `level_zero` only when nothing else uses the GPU's video engine.
 
 Device indices follow Level Zero's numbering with either backend, so `device_index` refers to the same GPU as in `torch.xpu`.
+
+## `CT2_XPU_RECOVERY`
+
+Recompute Whisper work that went wrong on an Intel GPU (`device="xpu"`), with either backend. On (`1`) by default; `0` turns it off.
+
+Every wrong decode diagnosed on an Intel Arc GPU so far was a decoding step whose scores came out NaN or infinite, and computing the same input again gave the right result. So each beam or greedy search step's scores are checked on the GPU, along with the encoder output and the language probabilities. When one holds a NaN or +Inf, the whole `generate`, `encode` or `detect_language` call is computed again from its inputs. The kernels are deterministic, so the recomputed result is the one a clean run gives. The check adds one kernel per step and no extra synchronization.
+
+A call is attempted `CT2_XPU_RECOVERY_ATTEMPTS` times (default 3), then once more with a wait after every launch, as `CT2_XPU_SYNC=1` does. That last result is returned whatever it holds, with a warning if it still failed the check.
+
+With `CT2_XPU_RECOVERY_RECHECK` on (the default), a `generate` batch whose output contains a hypothesis that reached the length limit, or one block of up to 16 tokens repeated back to back over at least 24 tokens, is computed a second time. Whisper produces such output on its own too, so it is kept when the second computation gives the same tokens; when it does not, one of the two went wrong without a NaN, and the result of an attempt that waits after every launch is returned instead. Sampled generation is not rechecked, since it gives a different result every time.
+
+Recomputations are logged at the info level (`CT2_VERBOSE=1`), with running totals, and each failed check at the debug level.
+
+The test hooks `CT2_XPU_TEST_INJECT_NAN`, `CT2_XPU_TEST_INJECT_NAN_CHECK`, `CT2_XPU_TEST_SUSPECT` and `CT2_XPU_TEST_PERTURB` are described in `src/fault_recovery.h`.

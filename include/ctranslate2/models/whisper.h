@@ -65,6 +65,19 @@ namespace ctranslate2 {
       std::vector<std::vector<StorageView>> logits;
       float no_speech_prob = 0;
 
+      // XPU fault recovery (src/fault_recovery.h), empty when this item's batch was
+      // computed once. The reason it was computed again: "nan" (this item's scores held a
+      // NaN or +Inf), "maxlen" or "repeat" (this item reached the length limit or loops,
+      // so the batch was computed a second time to compare), or "mismatch" (the second
+      // computation changed this item's tokens).
+      std::string recovery_reason;
+      // How many times the batch was computed in all.
+      size_t recovery_attempts = 0;
+      // "recomputed" (a later attempt was clean), "same" (the second computation gave the
+      // same tokens: the model's own output), "differed" (it did not, and an attempt that
+      // waits after every launch gave the result) or "unrecovered".
+      std::string recovery_outcome;
+
       size_t num_sequences() const {
         return sequences.size();
       }
@@ -153,6 +166,14 @@ namespace ctranslate2 {
       bool _is_multilingual;
 
       StorageView maybe_encode(StorageView features);
+      StorageView run_encoder(const StorageView& features);
+
+      std::vector<WhisperGenerationResult>
+      generate_once(StorageView memory,
+                    const std::vector<std::vector<size_t>>& prompts,
+                    const WhisperOptions& options,
+                    size_t sot_index,
+                    size_t prompt_length);
     };
 
     class Whisper : public ReplicaPool<WhisperReplica> {

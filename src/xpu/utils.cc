@@ -1,5 +1,6 @@
 #include "utils.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -226,9 +227,20 @@ namespace ctranslate2 {
       return *it->second;
     }
 
+    // Raised while fault recovery's last attempt runs (fault_recovery.h).
+    static std::atomic<int> forced_sync{0};
+
     bool sync_after_launch() {
       static const bool sync = read_bool_from_env("CT2_XPU_SYNC", false);
-      return sync;
+      return sync || forced_sync.load(std::memory_order_relaxed) > 0;
+    }
+
+    void push_forced_sync() {
+      forced_sync.fetch_add(1);
+    }
+
+    void pop_forced_sync() {
+      forced_sync.fetch_sub(1);
     }
 
     bool check_bounds() {

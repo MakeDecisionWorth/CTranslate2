@@ -51,7 +51,10 @@ namespace ctranslate2 {
     // whichever unrelated call happens to fail next, so a crash points at an innocent
     // bystander. Waiting after every launch makes the offending launch itself throw, and
     // SYCL_CHECK then names its source location. Much too slow to leave on.
+    // Also true while push_forced_sync() is in effect: fault recovery's last attempt.
     bool sync_after_launch();
+    void push_forced_sync();
+    void pop_forced_sync();
 
     // Set CT2_XPU_CHECK_BOUNDS=1 to make the kernels whose indices come from device
     // memory range-check them, skip the access when it is out of range, and record the

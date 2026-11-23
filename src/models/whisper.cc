@@ -1,11 +1,13 @@
 #include "ctranslate2/models/whisper.h"
 
 #include <algorithm>
+#include <functional>
 
 #include "ctranslate2/decoding.h"
 
 #include "dispatch.h"
 #include "dtw.h"
+#include "fault_recovery.h"
 
 #ifdef CT2_WITH_CUDA
 #  include "cuda/utils.h"
@@ -89,8 +91,7 @@ namespace ctranslate2 {
       const DataType dtype = _encoder->output_type();
       features.move_to(device, dtype);
 
-      StorageView encoder_output(dtype, device);
-      (*_encoder)(features, encoder_output);
+      StorageView encoder_output = run_encoder(features);
 
       if (to_cpu) {
         if (device != Device::CPU)
@@ -113,9 +114,20 @@ namespace ctranslate2 {
       if (_encoder->is_encoded(features))
         return features;
 
-      StorageView encoder_output(dtype, device);
-      (*_encoder)(features, encoder_output);
-      return encoder_output;
+      return run_encoder(features);
+    }
+
+    // The encoder, run again when its output holds a NaN or +Inf (fault_recovery.h).
+    StorageView WhisperReplica::run_encoder(const StorageView& features) {
+      const Device device = _model->device();
+      const DataType dtype = _encoder->output_type();
+      const std::function<StorageView()> attempt = [&]() {
+        StorageView encoder_output(dtype, device);
+        (*_encoder)(features, encoder_output);
+        fault_recovery::check(encoder_output, "the encoder output");
+        return encoder_output;
+      };
+      return fault_recovery::run(device, "encode", attempt);
     }
 
     std::vector<WhisperGenerationResult>
@@ -189,6 +201,16 @@ namespace ctranslate2 {
       }
     }
 
+    static std::vector<std::vector<size_t>>
+    all_hypotheses(const std::vector<WhisperGenerationResult>& results) {
+      std::vector<std::vector<size_t>> hypotheses;
+      for (const auto& result : results)
+        hypotheses.insert(hypotheses.end(),
+                          result.sequences_ids.begin(),
+                          result.sequences_ids.end());
+      return hypotheses;
+    }
+
     class ApplyTimestampRules;
 
     class GetNoSpeechProbs : public LogitsProcessor {
@@ -245,11 +267,122 @@ namespace ctranslate2 {
       size_t prompt_length = 0;  // Length of the prompt before the text tokens.
       check_prompts(prompts, _sot_id, _no_timestamps_id, sot_index, prompt_length);
 
-      const auto& vocabulary = _model->get_vocabulary();
       const auto scoped_device_setter = _model->get_scoped_device_setter();
+      const Device device = _model->device();
+      StorageView memory = maybe_encode(std::move(features));
+
+      if (!fault_recovery::enabled(device))
+        return generate_once(std::move(memory), prompts, options, sot_index, prompt_length);
+
+      // Each attempt decodes from its own copy of the encoder output.
+      const std::function<std::vector<WhisperGenerationResult>()> attempt = [&]() {
+        return generate_once(StorageView(memory), prompts, options, sot_index, prompt_length);
+      };
+      fault_recovery::Report report;
+      auto results = fault_recovery::run(device, "generate", attempt, &report);
+
+      // Why each item was computed again, if it was, and with what outcome.
+      const size_t batch_size = results.size();
+      std::vector<std::string> reason(batch_size), outcome(batch_size);
+      for (const dim_t row : report.rows) {
+        if (row >= 0 && static_cast<size_t>(row) < batch_size) {
+          reason[row] = "nan";
+          outcome[row] = report.unrecovered ? "unrecovered" : "recomputed";
+        }
+      }
+      size_t computations = report.attempts;
+
+      // A hypothesis that loops or runs to the length limit is what a bad step without a
+      // NaN would most likely leave behind, but Whisper produces those on its own too. So
+      // the batch is computed again: the same result means the model's own output, a
+      // different one means one of the two went wrong, and an attempt that waits after
+      // every launch decides. Sampling gives a different result every time, so it is
+      // left alone.
+      const bool sampling = options.sampling_topk != 1 && options.sampling_temperature != 0;
+      if (!sampling && fault_recovery::recheck_enabled()) {
+        const dim_t total_max_length = options.max_length;
+        const dim_t start_step = prompt_length > 1 ? prompt_length - 1 : 0;
+        const dim_t max_length = std::min(total_max_length / 2, total_max_length - start_step);
+
+        std::vector<const char*> suspect(batch_size, nullptr);
+        bool any_suspect = false;
+        for (size_t i = 0; i < batch_size; ++i) {
+          for (const auto& tokens : results[i].sequences_ids) {
+            if ((suspect[i] = fault_recovery::suspicion(tokens, max_length)))
+              break;
+          }
+          any_suspect = any_suspect || suspect[i];
+        }
+
+        if (any_suspect) {
+          const auto hypotheses = all_hypotheses(results);
+          fault_recovery::Report again_report;
+          auto again = fault_recovery::run(device, "generate (recheck)", attempt, &again_report);
+          computations += again_report.attempts;
+          for (const dim_t row : again_report.rows)
+            if (row >= 0 && static_cast<size_t>(row) < batch_size && reason[row].empty())
+              reason[row] = "nan";
+
+          const bool same = all_hypotheses(again) == hypotheses;
+          std::vector<bool> changed(batch_size, false);
+          if (!same) {
+            for (size_t i = 0; i < batch_size && i < again.size(); ++i)
+              changed[i] = again[i].sequences_ids != results[i].sequences_ids;
+
+            fault_recovery::Attempt final_attempt(fault_recovery::Mode::Final);
+            results = attempt();
+            ++computations;
+            if (final_attempt.faulted())
+              fault_recovery::log_unrecovered("generate: a batch computed twice came out"
+                                              " differently, and the attempt that waits"
+                                              " after every launch is faulty too");
+            else
+              fault_recovery::log_recovered("generate: a batch computed twice came out"
+                                            " differently; kept the attempt that waits"
+                                            " after every launch");
+            for (size_t i = 0; i < batch_size; ++i) {
+              if (!suspect[i] && !changed[i])
+                continue;
+              if (reason[i].empty())
+                reason[i] = suspect[i] ? suspect[i] : "mismatch";
+              outcome[i] = final_attempt.faulted() ? "unrecovered" : "differed";
+            }
+          } else {
+            fault_recovery::log_detail("generate: a loop or a hypothesis at the length"
+                                       " limit came out the same when computed again");
+            for (size_t i = 0; i < batch_size; ++i) {
+              if (!suspect[i])
+                continue;
+              if (reason[i].empty())
+                reason[i] = suspect[i];
+              if (outcome[i].empty())
+                outcome[i] = "same";
+            }
+          }
+        }
+      }
+
+      for (size_t i = 0; i < batch_size; ++i) {
+        if (reason[i].empty())
+          continue;
+        results[i].recovery_reason = reason[i];
+        results[i].recovery_outcome = outcome[i];
+        results[i].recovery_attempts = computations;
+      }
+
+      return results;
+    }
+
+    std::vector<WhisperGenerationResult>
+    WhisperReplica::generate_once(StorageView memory,
+                                  const std::vector<std::vector<size_t>>& prompts,
+                                  const WhisperOptions& options,
+                                  const size_t sot_index,
+                                  const size_t prompt_length) {
+      const auto& vocabulary = _model->get_vocabulary();
 
       layers::DecoderState state = _decoder->initial_state();
-      state.emplace("memory", maybe_encode(std::move(features)));
+      state.emplace("memory", std::move(memory));
 
       _decoder->update_output_layer(_model->preferred_size_multiple());
 
@@ -285,6 +418,7 @@ namespace ctranslate2 {
           StorageView sot_index_batch({inputs.dim(0)}, int32_t(sot_index), device);
           StorageView logits(dtype, device);
           _decoder->compute_logits_for_steps(outputs, sot_index_batch, logits);
+          fault_recovery::check(logits, "the no-speech logits");
           no_speech_probs = get_no_speech_probs_from_logits(logits, _no_speech_id);
         }
 
@@ -346,6 +480,13 @@ namespace ctranslate2 {
                                                    start_tokens,
                                                    {_eot_id},
                                                    decoding_options);
+
+      // Test hook: a wrong result without a NaN, for the recheck to catch.
+      if (fault_recovery::test_perturb_last_search()
+          && !results.empty()
+          && !results[0].hypotheses.empty()
+          && !results[0].hypotheses[0].empty())
+        results[0].hypotheses[0].back() ^= 1;
 
       if (no_speech_probs_processor)
         no_speech_probs = no_speech_probs_processor->get_no_speech_probs();
@@ -613,14 +754,22 @@ namespace ctranslate2 {
       if (score_ids.device() != device)
         score_ids = score_ids.to(device);
 
-      layers::DecoderState state = _decoder->initial_state();
-      state.emplace("memory", maybe_encode(std::move(features)));
+      StorageView memory = maybe_encode(std::move(features));
+      const bool recover = fault_recovery::enabled(device);
+      const std::function<StorageView()> attempt = [&]() {
+        layers::DecoderState state = _decoder->initial_state();
+        // Each attempt reads its own copy of the encoder output.
+        state.emplace("memory", recover ? StorageView(memory) : std::move(memory));
 
-      StorageView logits(_decoder->output_type(), device);
-      StorageView lang_probs(logits.dtype(), device);
-      (*_decoder)(0, start_ids, state, &logits);
-      ops::Gather(/*axis=*/-1, /*batch_dims=*/1)(logits, score_ids, lang_probs);
-      ops::SoftMax()(lang_probs);
+        StorageView logits(_decoder->output_type(), device);
+        StorageView lang_probs(logits.dtype(), device);
+        (*_decoder)(0, start_ids, state, &logits);
+        ops::Gather(/*axis=*/-1, /*batch_dims=*/1)(logits, score_ids, lang_probs);
+        ops::SoftMax()(lang_probs);
+        fault_recovery::check(lang_probs, "the language probabilities");
+        return lang_probs;
+      };
+      StorageView lang_probs = fault_recovery::run(device, "detect_language", attempt);
 
       if (lang_probs.dtype() != DataType::FLOAT32)
         lang_probs = lang_probs.to_float32();

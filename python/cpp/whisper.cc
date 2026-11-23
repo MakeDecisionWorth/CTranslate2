@@ -128,6 +128,14 @@ namespace ctranslate2 {
                       "logits in each sequence (empty if :obj:`return_logits_vocab` was disabled).")
         .def_readonly("no_speech_prob", &models::WhisperGenerationResult::no_speech_prob,
                       "Probability of the no speech token (0 if :obj:`return_no_speech_prob` was disabled).")
+        .def_readonly("recovery_reason", &models::WhisperGenerationResult::recovery_reason,
+                      "On an XPU device, why this item's batch was computed again: "
+                      "``nan``, ``maxlen``, ``repeat`` or ``mismatch`` (empty if it was not).")
+        .def_readonly("recovery_attempts", &models::WhisperGenerationResult::recovery_attempts,
+                      "How many times the batch was computed in all (0 if only once).")
+        .def_readonly("recovery_outcome", &models::WhisperGenerationResult::recovery_outcome,
+                      "``recomputed``, ``same``, ``differed`` or ``unrecovered`` "
+                      "(empty if the batch was computed once).")
 
         .def("__repr__", [](const models::WhisperGenerationResult& result) {
           return "WhisperGenerationResult(sequences=" + std::string(py::repr(py::cast(result.sequences)))

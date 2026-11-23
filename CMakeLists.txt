@@ -140,6 +140,7 @@ set(SOURCES
   src/dtw.cc
   src/encoder.cc
   src/env.cc
+  src/fault_recovery.cc
   src/filesystem.cc
   src/generator.cc
   src/layers/attention_layer.cc
@@ -281,6 +282,7 @@ set(SYCL_HEADER_SOURCES
 
 set(SYCL_SOURCES
   src/xpu/allocator.cc
+  src/xpu/fault_check.cc
   src/xpu/gemm_xmx.cc
   src/xpu/primitives.cc
   src/xpu/utils.cc
