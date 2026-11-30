@@ -8,6 +8,9 @@
 #ifdef CT2_WITH_SYCL
 #  include "./xpu/utils.h"
 #endif
+#ifdef CT2_WITH_MPS
+#  include "mps/utils.h"
+#endif
 
 #include "cpu/backend.h"
 #include "env.h"
@@ -114,6 +117,15 @@ namespace ctranslate2 {
       return false;
 #endif
     }
+    case Device::MPS: {
+#ifdef CT2_WITH_MPS
+      (void)device_index;
+      return mps::has_mps();
+#else
+      (void)device_index;
+      return false;
+#endif
+    }
     default:
       return false;
     }
@@ -134,6 +146,15 @@ namespace ctranslate2 {
 #ifdef CT2_WITH_SYCL
       static const bool allow_float16 = read_bool_from_env("CT2_SYCL_ALLOW_FP16");
       return allow_float16 || xpu::gpu_supports_float16(device_index);
+#else
+      (void)device_index;
+      return false;
+#endif
+    }
+    case Device::MPS: {
+#ifdef CT2_WITH_MPS
+      (void)device_index;
+      return mps::has_mps();
 #else
       (void)device_index;
       return false;
@@ -171,6 +192,14 @@ namespace ctranslate2 {
 #endif
     case Device::CPU:
       return cpu::has_gemm_backend(ComputeType::INT8);
+    case Device::MPS:
+#ifdef CT2_WITH_MPS
+      (void)device_index;
+      return mps::has_mps();
+#else
+      (void)device_index;
+      return false;
+#endif
     default:
       return false;
     }
@@ -226,19 +255,35 @@ namespace ctranslate2 {
     }
 
     case ComputeType::INT8: {
+#ifdef CT2_WITH_MPS
+      // Generic INT8 is commonly carried over from CPU configurations.  Do not
+      // silently select a slower and numerically different MPS path.  Resolving
+      // to FLOAT16 converts saved INT8 weights once while loading the model and
+      // reports the compute type that is actually executed.
+      if (device == Device::MPS && support_float16)
+        return ComputeType::FLOAT16;
+#endif
       const DataType float_type = compute_type_to_data_type(model_compute_type).second;
       ComputeType actual_compute_type = ComputeType::INT8_FLOAT32;
 
-      switch (float_type) {
-      case DataType::FLOAT16:
+      // Generic INT8 means the backend may select its most efficient floating
+      // activation type. Apple GPUs strongly prefer FP16 arithmetic; using the
+      // saved model's FP32 type here made compute_type="int8" substantially
+      // slower than the explicit int8_float16 mode on MPS.
+      if (device == Device::MPS && support_float16) {
         actual_compute_type = ComputeType::INT8_FLOAT16;
-        break;
-      case DataType::BFLOAT16:
-        actual_compute_type = ComputeType::INT8_BFLOAT16;
-        break;
-      default:
-        actual_compute_type = ComputeType::INT8_FLOAT32;
-        break;
+      } else {
+        switch (float_type) {
+        case DataType::FLOAT16:
+          actual_compute_type = ComputeType::INT8_FLOAT16;
+          break;
+        case DataType::BFLOAT16:
+          actual_compute_type = ComputeType::INT8_BFLOAT16;
+          break;
+        default:
+          actual_compute_type = ComputeType::INT8_FLOAT32;
+          break;
+        }
       }
 
       const ComputeType resolved_compute_type = resolve_compute_type(actual_compute_type,
@@ -267,6 +312,10 @@ namespace ctranslate2 {
     }
 
     case ComputeType::INT8_FLOAT16: {
+#ifdef CT2_WITH_MPS
+      if (device == Device::MPS && support_float16)
+        return ComputeType::FLOAT16;
+#endif
       if (support_int8 && support_float16)
         return ComputeType::INT8_FLOAT16;
       if (!enable_fallback)
@@ -293,14 +342,24 @@ namespace ctranslate2 {
     }
 
     case ComputeType::AUTO: {
-      if (device != Device::CPU) {
+      // The custom INT8 path on Apple GPUs is useful for reduced model memory,
+      // but is not faster than FP16 for the common batch-1 decoder workload.
+      // Keep AUTO performance-oriented while still allowing explicit INT8 modes.
+      if (device == Device::MPS) {
+        if (support_float16)
+          return ComputeType::FLOAT16;
+        if (support_int8)
+          return ComputeType::INT8_FLOAT32;
+      }
+      if (device == Device::CUDA || device == Device::XPU) {
         if (support_int8 && support_float16)
           return ComputeType::INT8_FLOAT16;
         if (support_int8)
           return ComputeType::INT8_FLOAT32;
         if (support_float16)
           return ComputeType::FLOAT16;
-      } else {
+      }
+      if (device == Device::CPU) {
         if (support_int8)
           return ComputeType::INT8_FLOAT32;
         if (support_int16)
@@ -381,6 +440,13 @@ namespace ctranslate2 {
       else if ((compute_type == ComputeType::INT8_FLOAT16 || compute_type == ComputeType::INT8_BFLOAT16 || compute_type == ComputeType::INT8_FLOAT32)
           && cuda::gpu_has_int8_tensor_cores(device_index))
         return 16;
+    }
+#endif
+#ifdef CT2_WITH_MPS
+    if (device == Device::MPS && mps::has_mps()) {
+      (void)device_index;
+      if (compute_type == ComputeType::FLOAT16 || compute_type == ComputeType::BFLOAT16)
+        return 8;
     }
 #endif
     // Device::XPU keeps the default of 1 until the SYCL GEMM path is tuned for the

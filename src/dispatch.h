@@ -12,7 +12,7 @@
     throw std::invalid_argument(NAME " only supports float types");     \
 
 
-#if !defined(CT2_WITH_CUDA) && !defined(CT2_WITH_SYCL)
+#if !defined(CT2_WITH_CUDA) && !defined(CT2_WITH_SYCL) && !defined(CT2_WITH_MPS)
 
 #  define DEVICE_AND_FLOAT_DISPATCH(NAME, DEVICE, TYPE, STMTS)          \
   switch (TYPE) {                                                       \

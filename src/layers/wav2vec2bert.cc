@@ -39,8 +39,7 @@ namespace ctranslate2 {
       StorageView buffer2(input.dtype(), input.device());
       StorageView buffer3(input.dtype(), input.device());
       StorageView residual(input.dtype(), input.device());
-      // In the activations' type: a float32 scalar fails a float16 Mul.
-      const StorageView m = StorageView(static_cast<float>(0.5)).to(input.dtype());
+      StorageView m = StorageView(0.5f).to(input.dtype());
 
       _ffn1_layer_norm(input, buffer1);
       _ff1(buffer1, buffer2);
@@ -164,16 +163,9 @@ namespace ctranslate2 {
       ops::Add()(buffer1, residual, output);
     }
 
-    // A linear weight is registered as weight_packed once it has been packed for the device
-    // (see Model::process_linear_weights), so its presence is checked under both names.
-    static const StorageView* get_linear_weight_if_exists(const models::Model& model,
-                                                          const std::string& scope) {
-      const StorageView* weight = model.get_variable_if_exists(scope + "/weight");
-      return weight ? weight : model.get_variable_if_exists(scope + "/weight_packed");
-    }
-
     Wav2Vec2BertEncoder::Wav2Vec2BertEncoder(const models::Model& model, const std::string& scope)
-      : _return_logits(get_linear_weight_if_exists(model, scope + "/lm_head"))
+      : _return_logits(model.get_variable_if_exists(scope + "/lm_head/weight")
+                       || model.get_variable_if_exists(scope + "/lm_head/weight_packed"))
       , _fp_layer_norm(model, scope + "/fp_layer_norm")
       , _fp_projection(model, scope + "/fp_projection", nullptr, true)
       , _encoder_layers(build_layers_list<const EncoderLayer>(model,

@@ -22,65 +22,37 @@
 // The GPU cases are only emitted when the corresponding backend is compiled in.
 // Otherwise the case throws, which also keeps the templates from being instantiated
 // for a device that has no implementation.
-#if defined(CT2_WITH_CUDA) && defined(CT2_WITH_SYCL)
-#  define DEVICE_DISPATCH(DEVICE, STMTS)                \
-  switch (DEVICE) {                                     \
-    DEVICE_CASE(Device::CUDA, SINGLE_ARG(STMTS))        \
-    DEVICE_CASE(Device::XPU, SINGLE_ARG(STMTS))         \
-    DEVICE_CASE(Device::CPU, SINGLE_ARG(STMTS))         \
-  }
-#elif defined(CT2_WITH_CUDA)
-#  define DEVICE_DISPATCH(DEVICE, STMTS)                \
-  switch (DEVICE) {                                     \
-    DEVICE_CASE(Device::CUDA, SINGLE_ARG(STMTS))        \
-    UNSUPPORTED_DEVICE_CASE(Device::XPU)                \
-    DEVICE_CASE(Device::CPU, SINGLE_ARG(STMTS))         \
-  }
-#elif defined(CT2_WITH_SYCL)
-#  define DEVICE_DISPATCH(DEVICE, STMTS)                \
-  switch (DEVICE) {                                     \
-    UNSUPPORTED_DEVICE_CASE(Device::CUDA)               \
-    DEVICE_CASE(Device::XPU, SINGLE_ARG(STMTS))         \
-    DEVICE_CASE(Device::CPU, SINGLE_ARG(STMTS))         \
-  }
+#ifdef CT2_WITH_CUDA
+#  define CT2_CUDA_CASE(STMTS) DEVICE_CASE(Device::CUDA, SINGLE_ARG(STMTS))
 #else
-#  define DEVICE_DISPATCH(DEVICE, STMTS)                \
+#  define CT2_CUDA_CASE(STMTS) UNSUPPORTED_DEVICE_CASE(Device::CUDA)
+#endif
+#ifdef CT2_WITH_MPS
+#  define CT2_MPS_CASE(STMTS) DEVICE_CASE(Device::MPS, SINGLE_ARG(STMTS))
+#else
+#  define CT2_MPS_CASE(STMTS) UNSUPPORTED_DEVICE_CASE(Device::MPS)
+#endif
+#ifdef CT2_WITH_SYCL
+#  define CT2_XPU_CASE(STMTS) DEVICE_CASE(Device::XPU, SINGLE_ARG(STMTS))
+#else
+#  define CT2_XPU_CASE(STMTS) UNSUPPORTED_DEVICE_CASE(Device::XPU)
+#endif
+
+#define DEVICE_DISPATCH(DEVICE, STMTS)                  \
   switch (DEVICE) {                                     \
-    UNSUPPORTED_DEVICE_CASE(Device::CUDA)               \
-    UNSUPPORTED_DEVICE_CASE(Device::XPU)                \
+    CT2_CUDA_CASE(SINGLE_ARG(STMTS))                    \
+    CT2_MPS_CASE(SINGLE_ARG(STMTS))                     \
+    CT2_XPU_CASE(SINGLE_ARG(STMTS))                     \
     DEVICE_CASE(Device::CPU, SINGLE_ARG(STMTS))         \
   }
-#endif
 
 // Dispatch restricted to the GPU devices, for data types (fp16, bf16) that have no
 // CPU kernels. Using this instead of hardcoding a single GPU device keeps
 // primitives<Device::CPU> from being instantiated for those types.
-#if defined(CT2_WITH_CUDA) && defined(CT2_WITH_SYCL)
-#  define GPU_DEVICE_DISPATCH(DEVICE, STMTS)            \
+#define GPU_DEVICE_DISPATCH(DEVICE, STMTS)              \
   switch (DEVICE) {                                     \
-    DEVICE_CASE(Device::CUDA, SINGLE_ARG(STMTS))        \
-    DEVICE_CASE(Device::XPU, SINGLE_ARG(STMTS))         \
+    CT2_CUDA_CASE(SINGLE_ARG(STMTS))                    \
+    CT2_MPS_CASE(SINGLE_ARG(STMTS))                     \
+    CT2_XPU_CASE(SINGLE_ARG(STMTS))                     \
     UNSUPPORTED_DEVICE_CASE(Device::CPU)                \
   }
-#elif defined(CT2_WITH_CUDA)
-#  define GPU_DEVICE_DISPATCH(DEVICE, STMTS)            \
-  switch (DEVICE) {                                     \
-    DEVICE_CASE(Device::CUDA, SINGLE_ARG(STMTS))        \
-    UNSUPPORTED_DEVICE_CASE(Device::XPU)                \
-    UNSUPPORTED_DEVICE_CASE(Device::CPU)                \
-  }
-#elif defined(CT2_WITH_SYCL)
-#  define GPU_DEVICE_DISPATCH(DEVICE, STMTS)            \
-  switch (DEVICE) {                                     \
-    UNSUPPORTED_DEVICE_CASE(Device::CUDA)               \
-    DEVICE_CASE(Device::XPU, SINGLE_ARG(STMTS))         \
-    UNSUPPORTED_DEVICE_CASE(Device::CPU)                \
-  }
-#else
-#  define GPU_DEVICE_DISPATCH(DEVICE, STMTS)            \
-  switch (DEVICE) {                                     \
-    UNSUPPORTED_DEVICE_CASE(Device::CUDA)               \
-    UNSUPPORTED_DEVICE_CASE(Device::XPU)                \
-    UNSUPPORTED_DEVICE_CASE(Device::CPU)                \
-  }
-#endif
