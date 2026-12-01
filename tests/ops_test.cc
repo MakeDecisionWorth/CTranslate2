@@ -3266,8 +3266,8 @@ TEST(OpTest, SnakeRejectsAliasingIncludingClearedOutput) {
 
 TEST_P(OpDeviceTest, SnakeMatchesCpuAcrossBatchesAlphaLayoutsAndEmptyTime) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "Snake is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "Snake is not implemented for MPS or the XPU.";
   for (dim_t time : {0, 11, 10001}) {
     for (const Shape& shape : {Shape{3}, Shape{1, 3, 1}}) {
       StorageView x({2, 3, time});
@@ -3285,8 +3285,8 @@ TEST_P(OpDeviceTest, SnakeMatchesCpuAcrossBatchesAlphaLayoutsAndEmptyTime) {
 
 TEST_P(OpDeviceTest, SnakeMatchesCpuBeyondCappedGrid) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "Snake is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "Snake is not implemented for MPS or the XPU.";
   // More elements than 65535 blocks of 256 threads, with a partial final block.
   StorageView x({1, 2, 65535 * 128 + 17}, 0.1f);
   StorageView alpha({2}, std::vector<float>{1.f, -1.5f});
@@ -3314,8 +3314,8 @@ TEST_P(OpDeviceTest, SnakeValidationLeavesOutputUntouched) {
 
 TEST_P(OpDeviceTest, MoeTopKParallelRoutingMatchesCpuAcrossWidthsAndTies) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "MoeTopK is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "MoeTopK is not implemented for MPS or the XPU.";
   for (dim_t width : {1, 17, 256, 513}) {
     for (dim_t k : {dim_t(1), std::min(dim_t(8), width), width}) {
       SCOPED_TRACE("width=" + std::to_string(width) + ", k=" + std::to_string(k));
@@ -3388,8 +3388,8 @@ TEST(OpTest, MoeTopKNonfiniteLogits) {
 
 TEST_P(OpDeviceTest, MoeTopKNonfiniteLogits) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "MoeTopK is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "MoeTopK is not implemented for MPS or the XPU.";
   check_moe_topk_nonfinite(device);
 }
 
@@ -3485,8 +3485,8 @@ TEST(OpTest, MoeTopKRetainedCapacityAliasing) {
 
 TEST_P(OpDeviceTest, MoeTopKValidationAndEmptyRows) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "MoeTopK is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "MoeTopK is not implemented for MPS or the XPU.";
   StorageView host({1, 3}, 1.f);
   auto logits = host.to(device);
   StorageView ids(DataType::INT32, device), weights(DataType::FLOAT32, device);
@@ -3555,8 +3555,8 @@ TEST(OpTest, DequantizeFP8RejectsMalformedShapesTypesAndAliasing) {
 
 TEST_P(OpDeviceTest, DequantizeFP8MatchesCpuAndValidatesMetadata) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "DequantizeFP8 is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "DequantizeFP8 is not implemented for MPS or the XPU.";
   StorageView input({129, 130}, DataType::INT8),
       scale({2, 2}, std::vector<float>{.1f, .3f, 1.7f, 9.1f});
   for (dim_t i = 0; i < input.size(); ++i) {
@@ -3575,8 +3575,8 @@ TEST_P(OpDeviceTest, DequantizeFP8MatchesCpuAndValidatesMetadata) {
 
 TEST_P(OpDeviceTest, DequantizeFP8DecodesNaNCodes) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "DequantizeFP8 is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "DequantizeFP8 is not implemented for MPS or the XPU.";
   StorageView input({1, 2}, std::vector<int8_t>{int8_t(0x7f), int8_t(0xff)}, device);
   StorageView scale({1, 1}, 1.f, device), output(device);
   ops::DequantizeFP8()(input, scale, output);
@@ -3776,8 +3776,8 @@ namespace {
 
 TEST_P(OpDeviceTest, ConvTranspose1DGemmSizedInputsMatchScalarAcrossGroupsAndBoundaryParameters) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "ConvTranspose1D is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "ConvTranspose1D is not implemented for MPS or the XPU.";
   for (dim_t groups : {1, 2})
     for (dim_t dilation : {1, 2})
       for (dim_t output_padding : {0, 1})
@@ -3786,8 +3786,8 @@ TEST_P(OpDeviceTest, ConvTranspose1DGemmSizedInputsMatchScalarAcrossGroupsAndBou
 
 TEST_P(OpDeviceTest, ConvTranspose1DGemmTimeTilesPreserveOverlapsAndBiasAcrossTileBoundary) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "ConvTranspose1D is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "ConvTranspose1D is not implemented for MPS or the XPU.";
   // Contributions alone exceed the 16 MiB workspace bound, forcing multiple
   // input tiles whose overlapping output regions must accumulate, not reset.
   compare_transpose_with_scalar(device, 1, 8, 256, 4096, 5, 2, 1, 1, 2, 1);
@@ -4029,8 +4029,8 @@ TEST(OpTest, CausalDepthwiseConv1DTiledMatchesScalar) {
 
 TEST_P(OpDeviceTest, CausalDepthwiseConv1DMatchesCpuAndPreservesHistory) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "CausalDepthwiseConv1D is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "CausalDepthwiseConv1D is not implemented for MPS or the XPU.";
   for (dim_t channels : {5, 1100}) {
     for (dim_t kernel : {1, 4, 7}) {
       for (dim_t steps : {0, 1, 9, 65}) {
@@ -4059,8 +4059,8 @@ TEST_P(OpDeviceTest, CausalDepthwiseConv1DMatchesCpuAndPreservesHistory) {
 
 TEST_P(OpDeviceTest, CausalDepthwiseConv1DArbitraryChunksMatchPrefill) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "CausalDepthwiseConv1D is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "CausalDepthwiseConv1D is not implemented for MPS or the XPU.";
   for (dim_t channels : {3, 1100}) {
     SCOPED_TRACE(channels);
     StorageView input({2, 129, channels}), weight({channels, 4}), initial({2, channels, 3});
@@ -4117,8 +4117,8 @@ TEST_P(OpDeviceTest, CausalDepthwiseConv1DValidationDoesNotMutateHistoryOrOutput
 
 TEST_P(OpDeviceTest, GatedDeltaNetMatchesCpuAcrossBatchesHeadsAndKeySpecializations) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "GatedDeltaNet is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "GatedDeltaNet is not implemented for MPS or the XPU.";
   for (dim_t kd : {3, 64, 128}) {
     for (dim_t vd : {2, 257, 1025}) {
       for (dim_t steps : {0, 1, 5}) {
@@ -4144,8 +4144,8 @@ TEST_P(OpDeviceTest, GatedDeltaNetMatchesCpuAcrossBatchesHeadsAndKeySpecializati
 
 TEST_P(OpDeviceTest, GatedDeltaNetSingleStepsMatchPrefill) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "GatedDeltaNet is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "GatedDeltaNet is not implemented for MPS or the XPU.";
   const dim_t steps = 5, kd = 64, vd = 3;
   StorageView q({2, steps, 2, kd}), k(q.shape()), v({2, steps, 4, vd});
   StorageView g({2, steps, 4}, -.3f), beta({2, steps, 4}, .25f), initial({2, 4, kd, vd});
@@ -4199,8 +4199,8 @@ TEST_P(OpDeviceTest, GatedDeltaNetValidationPreservesState) {
 
 TEST_P(OpDeviceTest, ConvTranspose1DMatchesScalarAcrossParameters) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "ConvTranspose1D is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "ConvTranspose1D is not implemented for MPS or the XPU.";
   for (dim_t groups : {1, 2})
     for (dim_t dilation : {1, 2})
       for (dim_t output_padding : {0, 1})
@@ -4211,8 +4211,8 @@ TEST_P(OpDeviceTest, ConvTranspose1DMatchesScalarAcrossParameters) {
 
 TEST_P(OpDeviceTest, ConvTranspose1DBoundaryCases) {
   const Device device = GetParam();
-  if (device == Device::MPS)
-    GTEST_SKIP() << "ConvTranspose1D is not implemented for MPS.";
+  if (device == Device::MPS || device == Device::XPU)
+    GTEST_SKIP() << "ConvTranspose1D is not implemented for MPS or the XPU.";
   StorageView x({1, 2, 1}, std::vector<float>{2, 3}, device);
   StorageView w({2, 2, 1}, std::vector<float>{1, 10, 100, 1000}, device);
   StorageView bias({2}, std::vector<float>{-1, 2}, device);
