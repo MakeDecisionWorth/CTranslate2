@@ -492,9 +492,13 @@ namespace ctranslate2 {
                                         use_hard_prefix ? prefix_ids : nullptr);
 
     fault_recovery::StepCheck step_check(device, "beam search");
+    fault_recovery::StepUndo step_undo;
 
     for (dim_t step = 0; step < max_step; ++step) {
       const bool is_expanded = (!expand_after_first_step || step > 0);
+
+      // What this step changes, in case its check fails and it is computed again.
+      step_undo.record(step_check, state, topk_ids, &topk_scores);
 
       // Compute log probs for the current step.
       StorageView attention_step(dtype, device);
@@ -582,7 +586,15 @@ namespace ctranslate2 {
       if (!used_fused_beam_search) {
         step_check.enqueue(step, log_probs);
         sampler(log_probs, topk_ids, topk_scores, num_candidates);
-        step_check.collect(&batch_offset);
+        // A step that failed its check is computed again, from the state before it. The
+        // prefix bias keeps state of its own across steps, so it is not undone that way.
+        const bool again = step_check.collect(&batch_offset, [&]() {
+          return !bias_towards_prefix && step_undo.restore(state, topk_ids, &topk_scores);
+        });
+        if (again) {
+          --step;
+          continue;
+        }
       }
 
       // Unflatten the ids.
@@ -866,8 +878,11 @@ namespace ctranslate2 {
     const dim_t max_step = get_max_step(max_length, return_prefix, prefix_ids);
 
     fault_recovery::StepCheck step_check(device, "greedy search");
+    fault_recovery::StepUndo step_undo;
 
     for (dim_t step = 0; step < max_step; ++step) {
+      // What this step changes, in case its check fails and it is computed again.
+      step_undo.record(step_check, state, sample_from, nullptr);
       convert_to_original_word_ids(decoder, sample_from);
       decoder(start_step + step,
               sample_from.to(device),
@@ -905,7 +920,13 @@ namespace ctranslate2 {
 
       step_check.enqueue(step, log_probs);
       sampler(log_probs, best_ids, best_probs);
-      step_check.collect(&batch_offset);
+      // A step that failed its check is computed again, from the state before it.
+      if (step_check.collect(&batch_offset, [&]() {
+            return step_undo.restore(state, sample_from, nullptr);
+          })) {
+        --step;
+        continue;
+      }
       if (prefix_ids)
         update_sample_with_prefix(step, best_ids, best_probs, *prefix_ids, end_ids, batch_offset);
       if (attention_step_device)

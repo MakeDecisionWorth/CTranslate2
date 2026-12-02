@@ -49,8 +49,9 @@ namespace ctranslate2 {
 
     // Inside a fault_recovery attempt, every GEMM above checks what it stores: a NaN or
     // +-Inf - for float16 output also a value that overflowed on the way - sets
-    // 1 << (its tiling) in fault_recovery::device::gemm_fault_word(). This names the
-    // tiling of a bit.
+    // 1 << (its tiling) in fault_recovery::device::gemm_fault_word(), and the first GEMM
+    // to do so since the last read leaves its tag there too. This names the tiling of a
+    // bit.
     const char* xmx_tiling_name(unsigned bit);
 
   }

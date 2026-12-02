@@ -95,9 +95,12 @@ namespace ctranslate2 {
         // Tiles per row of the tile-major copies (see TiledL in run()): k steps in L,
         // TN-wide column tiles in Rt.
         size_t ktiles, qtiles;
-        // Where a non-finite output is flagged, and with which bit; nullptr: unchecked.
+        // Where a non-finite output is flagged (fault_recovery::device::gemm_fault_word),
+        // with which bit, and the tag kept if this GEMM is the first to flag; nullptr:
+        // unchecked.
         uint32_t* fault = nullptr;
         uint32_t fault_bit = 0;
+        uint32_t fault_tag = 0;
       };
 
       // Whether v, as stored, is NaN or +-Inf. A float16 value that overflowed is +-Inf by
@@ -116,12 +119,17 @@ namespace ctranslate2 {
       inline void store(const Problem& p, T* where, float value) {
         const T out = static_cast<T>(value);
         *where = out;
-        if (p.fault && non_finite(out))
-          ::sycl::atomic_ref<uint32_t,
-                             ::sycl::memory_order::relaxed,
-                             ::sycl::memory_scope::device,
-                             ::sycl::access::address_space::global_space>(*p.fault)
-            .fetch_or(p.fault_bit);
+        if (p.fault && non_finite(out)) {
+          using word = ::sycl::atomic_ref<uint32_t,
+                                          ::sycl::memory_order::relaxed,
+                                          ::sycl::memory_scope::device,
+                                          ::sycl::access::address_space::global_space>;
+          word(p.fault[0]).fetch_or(p.fault_bit);
+          // The queue runs the GEMMs one after another, so the first to get here is the
+          // one where the step went wrong; the others took its bad value as input.
+          uint32_t none = 0;
+          word(p.fault[1]).compare_exchange_strong(none, p.fault_tag);
+        }
       }
 
       template <typename Tm>
@@ -706,8 +714,10 @@ namespace ctranslate2 {
         const size_t Qp = round_up(p.Q, wg_cols(config, Split));
         p.ktiles = Kp / TK;
         p.qtiles = Qp / TN;
-        p.fault = fault_recovery::device::gemm_fault_word();
+        uint32_t seq = 0;
+        p.fault = fault_recovery::device::gemm_fault_word(&seq);
         p.fault_bit = uint32_t(1) << static_cast<unsigned>(config);
+        p.fault_tag = (seq << 8) | (static_cast<uint32_t>(config) + 1);
 
         if (config == Config::large_tiled) {
           // Both operands copied tile-major, so that every load is a whole request (see

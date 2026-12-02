@@ -6,6 +6,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include "ctranslate2/ops/slide.h"
 #include "env.h"
 
 namespace ctranslate2 {
@@ -26,6 +27,19 @@ namespace ctranslate2 {
       return n;
     }
 
+    int step_retries() {
+      static const int n = std::max(0, read_int_from_env("CT2_XPU_RECOVERY_STEP_RETRIES", 3));
+      return n;
+    }
+
+    void Finding::merge(const Finding& other) {
+      values = values || other.values;
+      rows.insert(rows.end(), other.rows.begin(), other.rows.end());
+      gemm |= other.gemm;
+      if (!gemm_first)
+        gemm_first = other.gemm_first;
+    }
+
     static std::string describe(const std::string& where,
                                 dim_t step,
                                 const Finding& finding) {
@@ -41,7 +55,7 @@ namespace ctranslate2 {
       }
       if (finding.gemm) {
         const std::string gemm = "a GEMM output went non-finite ("
-          + device::describe_gemm(finding.gemm) + ")";
+          + device::describe_gemm(finding.gemm, finding.gemm_first) + ")";
         return finding.values ? s.str() + ", and " + gemm : gemm + ", " + s.str();
       }
       return s.str();
@@ -123,6 +137,11 @@ namespace ctranslate2 {
       _gemm |= finding.gemm;
     }
 
+    void Attempt::record_step(const Finding& finding) {
+      _step_rows.insert(_step_rows.end(), finding.rows.begin(), finding.rows.end());
+      _step_gemm |= finding.gemm;
+    }
+
     // Test hooks.
 
     static std::vector<size_t> read_list_from_env(const char* var) {
@@ -181,19 +200,149 @@ namespace ctranslate2 {
       device::enqueue_check(x.buffer(), x.dtype(), _rows, x.size() / _rows);
     }
 
-    void StepCheck::collect(const std::vector<dim_t>* batch_offset) {
+    bool StepCheck::collect(const std::vector<dim_t>* batch_offset,
+                            const std::function<bool()>& undo) {
       if (!_attempt || _step < 0)
-        return;
+        return false;
       Finding finding = device::collect(_rows);
       const dim_t step = _step;
       _step = -1;
-      if (finding.empty())
-        return;
+
+      if (finding.empty()) {
+        if (_tries > 0) {
+          log_recovered(std::string(_where) + ": step " + std::to_string(step)
+                        + " came out clean when computed again (try "
+                        + std::to_string(_tries + 1) + ")");
+          _attempt->record_step(_retried);
+          _tries = 0;
+          _retried = Finding();
+        }
+        return false;
+      }
+
       if (batch_offset)
         for (auto& row : finding.rows)
           if (row < static_cast<dim_t>(batch_offset->size()))
             row = (*batch_offset)[row];
+
+      // The first flagging GEMM ran within this step, or none flagged.
+      const bool in_step = (finding.gemm_first >> 8) == 0
+        || (finding.gemm_first >> 8) > _gemms_before;
+      if (in_step && _tries < step_retries() && undo && undo()) {
+        ++faults_seen;
+        ++_tries;
+        log_detail(describe(_where, step, finding) + "; computing the step again");
+        _retried.merge(finding);
+        return true;
+      }
+
+      // Out of tries, or the step cannot be undone: the attempt decides.
+      finding.merge(_retried);
+      _tries = 0;
+      _retried = Finding();
       _attempt->report(_where, step, finding);
+      return false;
+    }
+
+    void StepCheck::begin_step() {
+      if (_attempt)
+        _gemms_before = device::gemms_since_read();
+    }
+
+    void StepUndo::record(StepCheck& check,
+                          const State& state,
+                          const StorageView& ids,
+                          const StorageView* scores) {
+      _recorded = check.active();
+      if (!_recorded)
+        return;
+      check.begin_step();
+      _entries.clear();
+      for (const auto& pair : state) {
+        const StorageView& x = pair.second;
+        _entries.emplace(pair.first, Entry{x.shape(), x.dtype(), x.device(), x.device_index(),
+                                           x.empty() ? nullptr : x.buffer()});
+      }
+      _ids = ids;
+      _has_scores = scores != nullptr;
+      if (scores)
+        _scores = *scores;
+    }
+
+    // The axis along which x grew from the recorded shape, or -1 when it did not grow
+    // along exactly one axis.
+    static dim_t grown_axis(const Shape& before, const Shape& after) {
+      if (before.size() != after.size())
+        return -1;
+      dim_t axis = -1;
+      for (size_t i = 0; i < before.size(); ++i) {
+        if (after[i] == before[i])
+          continue;
+        if (after[i] < before[i] || axis >= 0)
+          return -1;
+        axis = static_cast<dim_t>(i);
+      }
+      return axis;
+    }
+
+    bool StepUndo::restore(State& state, StorageView& ids, StorageView* scores) const {
+      if (!_recorded || (scores != nullptr) != _has_scores)
+        return false;
+
+      // First decide, then change anything.
+      struct Trim {
+        StorageView* x;
+        dim_t axis;
+        dim_t size;  // what is kept along axis
+      };
+      std::vector<Trim> trims;
+      std::vector<std::string> created;
+      std::vector<std::pair<StorageView*, const Entry*>> emptied;
+      for (auto& pair : state) {
+        StorageView& x = pair.second;
+        const auto it = _entries.find(pair.first);
+        if (it == _entries.end()) {
+          created.push_back(pair.first);
+          continue;
+        }
+        const Entry& before = it->second;
+        if (!before.buffer) {
+          if (!x.empty())
+            emptied.emplace_back(&x, &before);
+          continue;
+        }
+        if (x.empty())
+          return false;
+        if (x.buffer() == before.buffer) {
+          if (x.shape() != before.shape)
+            return false;
+          continue;
+        }
+        // A new buffer: only a cache with positions appended along one axis is undone.
+        const dim_t axis = grown_axis(before.shape, x.shape());
+        if (axis < 0 || x.dtype() != before.dtype || x.device() != before.device)
+          return false;
+        trims.push_back({&x, axis, before.shape[axis]});
+      }
+      for (const auto& pair : _entries)
+        if (state.find(pair.first) == state.end())
+          return false;  // the step removed an entry: nothing to rebuild it from
+
+      // The old positions are a copy of the old contents, which the step did not write.
+      for (const auto& trim : trims) {
+        StorageView kept(trim.x->dtype(), trim.x->device());
+        ops::Slide(trim.axis, 0, trim.size)(*trim.x, kept);
+        *trim.x = std::move(kept);
+      }
+      for (auto& [x, before] : emptied)
+        *x = StorageView(before->dtype, before->device);
+      for (const auto& name : created)
+        state.erase(name);
+
+      ids = _ids;
+      if (scores)
+        *scores = _scores;
+      return true;
     }
 
     static const std::vector<size_t>& inject_nan_checks() {
@@ -254,9 +403,10 @@ namespace ctranslate2 {
     namespace device {
       void enqueue_check(const void*, DataType, dim_t, dim_t) {}
       Finding collect(dim_t) { return {}; }
-      uint32_t* gemm_fault_word() { return nullptr; }
+      uint32_t* gemm_fault_word(uint32_t*) { return nullptr; }
       void clear_gemm_fault_word() {}
-      std::string describe_gemm(uint32_t) { return {}; }
+      uint32_t gemms_since_read() { return 0; }
+      std::string describe_gemm(uint32_t, uint32_t) { return {}; }
       void inject_nan(void*, DataType) {}
       void push_forced_sync() {}
       void pop_forced_sync() {}

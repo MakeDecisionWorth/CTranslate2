@@ -65,15 +65,16 @@ namespace ctranslate2 {
       std::vector<std::vector<StorageView>> logits;
       float no_speech_prob = 0;
 
-      // XPU fault recovery (src/fault_recovery.h), empty when this item's batch was
-      // computed once. The reason it was computed again: "nan" (this item's scores held a
-      // NaN or +Inf), "gemm" (a GEMM of the batch stored a non-finite value, which cannot
-      // be traced to one item), "maxlen" or "repeat" (this item reached the length limit
-      // or loops, so the batch was computed a second time to compare), or "mismatch" (the
+      // XPU fault recovery (src/fault_recovery.h), empty when nothing of this item's
+      // batch was computed again. The reason: "nan" (this item's scores held a NaN or
+      // +Inf), "gemm" (a GEMM of the batch stored a non-finite value, which cannot be
+      // traced to one item), "maxlen" or "repeat" (this item reached the length limit or
+      // loops, so the batch was computed a second time to compare), or "mismatch" (the
       // second computation changed this item's tokens).
       std::string recovery_reason;
       // How many times the batch was computed in all.
       size_t recovery_attempts = 0;
+      // "step" (only the failing decoding step was computed again, and came out clean),
       // "recomputed" (a later attempt was clean), "same" (the second computation gave the
       // same tokens: the model's own output), "differed" (it did not, and an attempt that
       // waits after every launch gave the result) or "unrecovered".

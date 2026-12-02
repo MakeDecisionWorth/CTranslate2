@@ -244,6 +244,9 @@ namespace ctranslate2 {
           const size_t batch_size = batch_offset.size();
           const size_t beam_size = logits.dim(0) / batch_size;
 
+          // Step 0 is computed again when its check fails (fault_recovery.h): keep only
+          // the last computation.
+          _no_speech_probs.clear();
           _no_speech_probs.reserve(batch_size);
           for (size_t i = 0; i < batch_size; ++i)
             _no_speech_probs.emplace_back(no_speech_probs[i * beam_size]);
@@ -297,6 +300,21 @@ namespace ctranslate2 {
             continue;
           reason[i] = "gemm";
           outcome[i] = report.unrecovered ? "unrecovered" : "recomputed";
+        }
+      }
+      // Steps of the returned attempt that failed and were computed again on their own.
+      for (const dim_t row : report.step_rows) {
+        if (row >= 0 && static_cast<size_t>(row) < batch_size && reason[row].empty()) {
+          reason[row] = "nan";
+          outcome[row] = "step";
+        }
+      }
+      if (report.step_gemm) {
+        for (size_t i = 0; i < batch_size; ++i) {
+          if (!reason[i].empty())
+            continue;
+          reason[i] = "gemm";
+          outcome[i] = "step";
         }
       }
       size_t computations = report.attempts;

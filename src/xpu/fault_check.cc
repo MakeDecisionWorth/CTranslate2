@@ -89,59 +89,85 @@ namespace ctranslate2 {
         }
       }
 
-      // The GEMM fault word, per thread and device like the row flags, and never
-      // reallocated: GEMMs enqueued earlier hold its address.
-      static uint32_t* gemm_word() {
-        static thread_local std::map<int, uint32_t*> per_device;
-        uint32_t*& word = per_device[xpu::get_device_index()];
-        if (!word) {
+      // The GEMM fault words (gemm_fault_word in fault_recovery.h), per thread and device
+      // like the row flags, and never reallocated: GEMMs enqueued earlier hold their
+      // address. With them, the number of GEMMs since they were last read.
+      struct GemmWords {
+        uint32_t* words = nullptr;
+        uint32_t since_read = 0;
+      };
+
+      static GemmWords& gemm_words() {
+        static thread_local std::map<int, GemmWords> per_device;
+        GemmWords& gemm = per_device[xpu::get_device_index()];
+        if (!gemm.words) {
           auto& queue = xpu::get_queue();
-          SYCL_CHECK(word = ::sycl::malloc_device<uint32_t>(1, queue));
-          if (!word)
-            THROW_RUNTIME_ERROR("Failed to allocate the XPU GEMM fault word");
-          SYCL_CHECK(queue.memset(word, 0, sizeof (uint32_t)).wait());
+          SYCL_CHECK(gemm.words = ::sycl::malloc_device<uint32_t>(2, queue));
+          if (!gemm.words)
+            THROW_RUNTIME_ERROR("Failed to allocate the XPU GEMM fault words");
+          SYCL_CHECK(queue.memset(gemm.words, 0, 2 * sizeof (uint32_t)).wait());
         }
-        return word;
+        return gemm;
       }
 
-      uint32_t* gemm_fault_word() {
+      uint32_t* gemm_fault_word(uint32_t* seq) {
         if (!Attempt::current())
           return nullptr;
-        uint32_t* word = gemm_word();
+        GemmWords& gemm = gemm_words();
+        *seq = ++gemm.since_read;
         if (test_inject_gemm()) {
-          constexpr uint32_t injected = uint32_t(1) << 31;
-          SYCL_CHECK(xpu::get_queue().single_task([=]() { *word |= injected; }));
+          uint32_t* words = gemm.words;
+          const uint32_t tag = (*seq << 8) | 0xFF;  // tiling 0xFE: the test hook
+          SYCL_CHECK(xpu::get_queue().single_task([=]() {
+            words[0] |= uint32_t(1) << 31;
+            if (!words[1])
+              words[1] = tag;
+          }));
         }
-        return word;
+        return gemm.words;
       }
 
       void clear_gemm_fault_word() {
-        SYCL_CHECK(xpu::get_queue().memset(gemm_word(), 0, sizeof (uint32_t)));
+        GemmWords& gemm = gemm_words();
+        gemm.since_read = 0;
+        SYCL_CHECK(xpu::get_queue().memset(gemm.words, 0, 2 * sizeof (uint32_t)));
       }
 
-      std::string describe_gemm(uint32_t bits) {
-        std::string names;
+      uint32_t gemms_since_read() {
+        return gemm_words().since_read;
+      }
+
+      static std::string tiling(unsigned index) {
+        return index == 0xFE ? "injected by CT2_XPU_TEST_INJECT_GEMM" : xpu::xmx_tiling_name(index);
+      }
+
+      std::string describe_gemm(uint32_t bits, uint32_t first) {
+        std::string all;
         for (unsigned bit = 0; bit < 32; ++bit) {
           if (!(bits & (uint32_t(1) << bit)))
             continue;
-          if (!names.empty())
-            names += ", ";
-          names += bit == 31 ? "injected by CT2_XPU_TEST_INJECT_GEMM" : xpu::xmx_tiling_name(bit);
+          if (!all.empty())
+            all += ", ";
+          all += tiling(bit == 31 ? 0xFE : bit);
         }
-        return names;
+        if (!first)
+          return all;
+        return "first " + tiling((first & 0xFF) - 1) + ", GEMM " + std::to_string(first >> 8)
+          + " since the last check; all " + all;
       }
 
       Finding collect(dim_t rows) {
         Finding finding;
         auto& queue = xpu::get_queue();
-        uint32_t* gemm = gemm_word();
+        GemmWords& gemm = gemm_words();
+        gemm.since_read = 0;
         const size_t count = rows > 0 ? (static_cast<size_t>(rows) + 31) / 32 : 0;
         uint32_t* words = count > 0 ? flags_for(rows).words : nullptr;
-        // The GEMM word last; the queue is in order, so one wait covers both copies.
-        std::vector<uint32_t> host(count + 1);
+        // The GEMM words last; the queue is in order, so one wait covers both copies.
+        std::vector<uint32_t> host(count + 2);
         if (count > 0)
           SYCL_CHECK(queue.memcpy(host.data(), words, count * sizeof (uint32_t)));
-        SYCL_CHECK(queue.memcpy(host.data() + count, gemm, sizeof (uint32_t)).wait());
+        SYCL_CHECK(queue.memcpy(host.data() + count, gemm.words, 2 * sizeof (uint32_t)).wait());
         for (size_t w = 0; w < count; ++w) {
           if (!host[w])
             continue;
@@ -153,8 +179,9 @@ namespace ctranslate2 {
         if (finding.values)
           SYCL_CHECK(queue.memset(words, 0, count * sizeof (uint32_t)));
         finding.gemm = host[count];
-        if (finding.gemm)
-          SYCL_CHECK(queue.memset(gemm, 0, sizeof (uint32_t)));
+        finding.gemm_first = host[count + 1];
+        if (finding.gemm || finding.gemm_first)
+          SYCL_CHECK(queue.memset(gemm.words, 0, 2 * sizeof (uint32_t)));
         return finding;
       }
 

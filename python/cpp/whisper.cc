@@ -135,7 +135,7 @@ namespace ctranslate2 {
         .def_readonly("recovery_attempts", &models::WhisperGenerationResult::recovery_attempts,
                       "How many times the batch was computed in all (0 if only once).")
         .def_readonly("recovery_outcome", &models::WhisperGenerationResult::recovery_outcome,
-                      "``recomputed``, ``same``, ``differed`` or ``unrecovered`` "
+                      "``step``, ``recomputed``, ``same``, ``differed`` or ``unrecovered`` "
                       "(empty if the batch was computed once).")
 
         .def("__repr__", [](const models::WhisperGenerationResult& result) {
