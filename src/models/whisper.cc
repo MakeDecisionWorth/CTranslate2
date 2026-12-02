@@ -290,6 +290,15 @@ namespace ctranslate2 {
           outcome[row] = report.unrecovered ? "unrecovered" : "recomputed";
         }
       }
+      // A GEMM fault concerns the whole batch.
+      if (report.gemm) {
+        for (size_t i = 0; i < batch_size; ++i) {
+          if (!reason[i].empty())
+            continue;
+          reason[i] = "gemm";
+          outcome[i] = report.unrecovered ? "unrecovered" : "recomputed";
+        }
+      }
       size_t computations = report.attempts;
 
       // A hypothesis that loops or runs to the length limit is what a bad step without a
@@ -322,6 +331,10 @@ namespace ctranslate2 {
           for (const dim_t row : again_report.rows)
             if (row >= 0 && static_cast<size_t>(row) < batch_size && reason[row].empty())
               reason[row] = "nan";
+          if (again_report.gemm)
+            for (size_t i = 0; i < batch_size; ++i)
+              if (reason[i].empty())
+                reason[i] = "gemm";
 
           const bool same = all_hypotheses(again) == hypotheses;
           std::vector<bool> changed(batch_size, false);
@@ -331,6 +344,7 @@ namespace ctranslate2 {
 
             fault_recovery::Attempt final_attempt(fault_recovery::Mode::Final);
             results = attempt();
+            final_attempt.finish();
             ++computations;
             if (final_attempt.faulted())
               fault_recovery::log_unrecovered("generate: a batch computed twice came out"

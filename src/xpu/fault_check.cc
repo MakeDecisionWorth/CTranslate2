@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <map>
 
+#include "gemm_xmx.h"
 #include "utils.h"
 
 namespace ctranslate2 {
@@ -88,27 +89,73 @@ namespace ctranslate2 {
         }
       }
 
-      std::vector<dim_t> collect(dim_t rows) {
-        std::vector<dim_t> flagged;
-        if (rows <= 0)
-          return flagged;
-        Flags& flags = flags_for(rows);
-        const size_t count = (static_cast<size_t>(rows) + 31) / 32;
-        std::vector<uint32_t> host(count);
+      // The GEMM fault word, per thread and device like the row flags, and never
+      // reallocated: GEMMs enqueued earlier hold its address.
+      static uint32_t* gemm_word() {
+        static thread_local std::map<int, uint32_t*> per_device;
+        uint32_t*& word = per_device[xpu::get_device_index()];
+        if (!word) {
+          auto& queue = xpu::get_queue();
+          SYCL_CHECK(word = ::sycl::malloc_device<uint32_t>(1, queue));
+          if (!word)
+            THROW_RUNTIME_ERROR("Failed to allocate the XPU GEMM fault word");
+          SYCL_CHECK(queue.memset(word, 0, sizeof (uint32_t)).wait());
+        }
+        return word;
+      }
+
+      uint32_t* gemm_fault_word() {
+        if (!Attempt::current())
+          return nullptr;
+        uint32_t* word = gemm_word();
+        if (test_inject_gemm()) {
+          constexpr uint32_t injected = uint32_t(1) << 31;
+          SYCL_CHECK(xpu::get_queue().single_task([=]() { *word |= injected; }));
+        }
+        return word;
+      }
+
+      void clear_gemm_fault_word() {
+        SYCL_CHECK(xpu::get_queue().memset(gemm_word(), 0, sizeof (uint32_t)));
+      }
+
+      std::string describe_gemm(uint32_t bits) {
+        std::string names;
+        for (unsigned bit = 0; bit < 32; ++bit) {
+          if (!(bits & (uint32_t(1) << bit)))
+            continue;
+          if (!names.empty())
+            names += ", ";
+          names += bit == 31 ? "injected by CT2_XPU_TEST_INJECT_GEMM" : xpu::xmx_tiling_name(bit);
+        }
+        return names;
+      }
+
+      Finding collect(dim_t rows) {
+        Finding finding;
         auto& queue = xpu::get_queue();
-        SYCL_CHECK(queue.memcpy(host.data(), flags.words, count * sizeof (uint32_t)).wait());
-        bool any = false;
+        uint32_t* gemm = gemm_word();
+        const size_t count = rows > 0 ? (static_cast<size_t>(rows) + 31) / 32 : 0;
+        uint32_t* words = count > 0 ? flags_for(rows).words : nullptr;
+        // The GEMM word last; the queue is in order, so one wait covers both copies.
+        std::vector<uint32_t> host(count + 1);
+        if (count > 0)
+          SYCL_CHECK(queue.memcpy(host.data(), words, count * sizeof (uint32_t)));
+        SYCL_CHECK(queue.memcpy(host.data() + count, gemm, sizeof (uint32_t)).wait());
         for (size_t w = 0; w < count; ++w) {
           if (!host[w])
             continue;
-          any = true;
+          finding.values = true;
           for (size_t b = 0; b < 32; ++b)
             if (host[w] & (uint32_t(1) << b))
-              flagged.push_back(static_cast<dim_t>(w * 32 + b));
+              finding.rows.push_back(static_cast<dim_t>(w * 32 + b));
         }
-        if (any)
-          SYCL_CHECK(queue.memset(flags.words, 0, count * sizeof (uint32_t)));
-        return flagged;
+        if (finding.values)
+          SYCL_CHECK(queue.memset(words, 0, count * sizeof (uint32_t)));
+        finding.gemm = host[count];
+        if (finding.gemm)
+          SYCL_CHECK(queue.memset(gemm, 0, sizeof (uint32_t)));
+        return finding;
       }
 
       void inject_nan(void* data, DataType dtype) {

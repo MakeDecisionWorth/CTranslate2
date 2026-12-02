@@ -182,7 +182,7 @@ Device indices follow Level Zero's numbering with either backend, so `device_ind
 
 Recompute Whisper work that went wrong on an Intel GPU (`device="xpu"`), with either backend. On (`1`) by default; `0` turns it off.
 
-Every wrong decode diagnosed on an Intel Arc GPU so far was a decoding step whose scores came out NaN or infinite, and computing the same input again gave the right result. So each beam or greedy search step's scores are checked on the GPU, along with the encoder output and the language probabilities. When one holds a NaN or +Inf, the whole `generate`, `encode` or `detect_language` call is computed again from its inputs. The kernels are deterministic, so the recomputed result is the one a clean run gives. The check adds one kernel per step and no extra synchronization.
+The wrong results come from the GPU's matrix engines: now and then one instruction of a GEMM runs with the wrong operands, so one tile of its output comes out wrong, nearly always far out of range. Computing the same input again gives the right result. So every GEMM checks what it stores: a NaN or infinite value, which for float16 output includes one that overflowed, is flagged. A GEMM has to check its own output, because after a softmax a wrong attention score looks like an ordinary probability. Each beam or greedy search step's scores are also checked, along with the encoder output and the language probabilities. When anything is flagged, the whole `generate`, `encode` or `detect_language` call is computed again from its inputs. The kernels are deterministic, so the recomputed result is the one a clean run gives. The checks add one kernel per step and no extra synchronization inside the work.
 
 A call is attempted `CT2_XPU_RECOVERY_ATTEMPTS` times (default 3), then once more with a wait after every launch, as `CT2_XPU_SYNC=1` does. That last result is returned whatever it holds, with a warning if it still failed the check.
 
@@ -190,4 +190,4 @@ With `CT2_XPU_RECOVERY_RECHECK` on (the default), a `generate` batch whose outpu
 
 Recomputations are logged at the info level (`CT2_VERBOSE=1`), with running totals, and each failed check at the debug level.
 
-The test hooks `CT2_XPU_TEST_INJECT_NAN`, `CT2_XPU_TEST_INJECT_NAN_CHECK`, `CT2_XPU_TEST_SUSPECT` and `CT2_XPU_TEST_PERTURB` are described in `src/fault_recovery.h`.
+The test hooks `CT2_XPU_TEST_INJECT_NAN`, `CT2_XPU_TEST_INJECT_NAN_CHECK`, `CT2_XPU_TEST_INJECT_GEMM`, `CT2_XPU_TEST_SUSPECT` and `CT2_XPU_TEST_PERTURB` are described in `src/fault_recovery.h`.

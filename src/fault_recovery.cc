@@ -28,25 +28,30 @@ namespace ctranslate2 {
 
     static std::string describe(const std::string& where,
                                 dim_t step,
-                                const std::vector<dim_t>& rows) {
+                                const Finding& finding) {
       std::ostringstream s;
-      s << "NaN or +Inf in " << where;
+      s << (finding.values ? "NaN or +Inf in " : "found at ") << where;
       if (step >= 0)
         s << " at step " << step;
-      if (!rows.empty()) {
+      if (!finding.rows.empty()) {
         s << ", rows {";
-        for (size_t i = 0; i < rows.size(); ++i)
-          s << (i ? "," : "") << rows[i];
+        for (size_t i = 0; i < finding.rows.size(); ++i)
+          s << (i ? "," : "") << finding.rows[i];
         s << "}";
+      }
+      if (finding.gemm) {
+        const std::string gemm = "a GEMM output went non-finite ("
+          + device::describe_gemm(finding.gemm) + ")";
+        return finding.values ? s.str() + ", and " + gemm : gemm + ", " + s.str();
       }
       return s.str();
     }
 
     FaultDetected::FaultDetected(const std::string& where,
                                  dim_t step,
-                                 const std::vector<dim_t>& rows)
-      : std::runtime_error(describe(where, step, rows))
-      , _rows(rows)
+                                 const Finding& finding)
+      : std::runtime_error(describe(where, step, finding))
+      , _finding(finding)
     {
     }
 
@@ -82,6 +87,9 @@ namespace ctranslate2 {
       , _previous(t_attempt)
     {
       t_attempt = this;
+      // A GEMM before this attempt - a previous one that threw, or work outside any -
+      // must not count against it.
+      device::clear_gemm_fault_word();
       if (_mode == Mode::Final)
         device::push_forced_sync();
     }
@@ -96,16 +104,23 @@ namespace ctranslate2 {
       return t_attempt;
     }
 
+    void Attempt::finish() {
+      Finding finding = device::collect(0);
+      if (!finding.empty())
+        report("the end of the attempt", -1, finding);
+    }
+
     void Attempt::report(const std::string& where,
                          dim_t step,
-                         const std::vector<dim_t>& rows) {
+                         const Finding& finding) {
       ++faults_seen;
       if (_mode == Mode::Checked)
-        throw FaultDetected(where, step, rows);
+        throw FaultDetected(where, step, finding);
       if (!_faulted)
-        log_detail("final attempt: " + describe(where, step, rows));
+        log_detail("final attempt: " + describe(where, step, finding));
       _faulted = true;
-      _rows.insert(_rows.end(), rows.begin(), rows.end());
+      _rows.insert(_rows.end(), finding.rows.begin(), finding.rows.end());
+      _gemm |= finding.gemm;
     }
 
     // Test hooks.
@@ -169,21 +184,28 @@ namespace ctranslate2 {
     void StepCheck::collect(const std::vector<dim_t>* batch_offset) {
       if (!_attempt || _step < 0)
         return;
-      std::vector<dim_t> flagged = device::collect(_rows);
+      Finding finding = device::collect(_rows);
       const dim_t step = _step;
       _step = -1;
-      if (flagged.empty())
+      if (finding.empty())
         return;
       if (batch_offset)
-        for (auto& row : flagged)
+        for (auto& row : finding.rows)
           if (row < static_cast<dim_t>(batch_offset->size()))
             row = (*batch_offset)[row];
-      _attempt->report(_where, step, flagged);
+      _attempt->report(_where, step, finding);
     }
 
     static const std::vector<size_t>& inject_nan_checks() {
       static const auto list = read_list_from_env("CT2_XPU_TEST_INJECT_NAN_CHECK");
       return list;
+    }
+
+    static std::atomic<size_t> gemms{0};
+
+    bool test_inject_gemm() {
+      static const auto list = read_list_from_env("CT2_XPU_TEST_INJECT_GEMM");
+      return !list.empty() && listed(list, ++gemms);
     }
 
     static std::atomic<size_t> checks{0};
@@ -195,8 +217,11 @@ namespace ctranslate2 {
       if (listed(inject_nan_checks(), ++checks))
         device::inject_nan(const_cast<void*>(x.buffer()), x.dtype());
       device::enqueue_check(x.buffer(), x.dtype(), 1, x.size());
-      if (!device::collect(1).empty())
-        attempt->report(where, -1, {});
+      Finding finding = device::collect(1);
+      // x is checked as a single row, which says nothing about batch items.
+      finding.rows.clear();
+      if (!finding.empty())
+        attempt->report(where, -1, finding);
     }
 
     // True when some block of 1 to 16 tokens repeats back to back enough times to cover
@@ -228,7 +253,10 @@ namespace ctranslate2 {
 #ifndef CT2_WITH_SYCL
     namespace device {
       void enqueue_check(const void*, DataType, dim_t, dim_t) {}
-      std::vector<dim_t> collect(dim_t) { return {}; }
+      Finding collect(dim_t) { return {}; }
+      uint32_t* gemm_fault_word() { return nullptr; }
+      void clear_gemm_fault_word() {}
+      std::string describe_gemm(uint32_t) { return {}; }
       void inject_nan(void*, DataType) {}
       void push_forced_sync() {}
       void pop_forced_sync() {}

@@ -14,6 +14,8 @@
 #include "ctranslate2/ops/ops.h"
 #include "ctranslate2/primitives.h"
 #ifdef CT2_WITH_SYCL
+#  include "fault_recovery.h"
+#  include "xpu/gemm_xmx.h"
 #  include "xpu/utils.h"
 #endif
 #ifdef CT2_WITH_MPS
@@ -4326,6 +4328,58 @@ TEST(XpuGemmTest, PackedFloat32Weight) {
       if (!(std::abs(g[i] - e[i]) <= 1e-3f + 1e-4f * std::abs(e[i])))  // NaN counts
         ++mismatches;
     EXPECT_EQ(mismatches, 0);
+  }
+}
+
+// Inside a fault_recovery attempt, every XMX GEMM flags an output it stores as NaN or
+// +-Inf, with the bit of its tiling: float16 overflow included, after split-K's shares are
+// summed, and in the float32 GEMM. A clean GEMM flags nothing. Each shape is meant to
+// select the tiling named with it.
+TEST(XpuGemmTest, FlagsNonFiniteOutput) {
+  if (!xpu::has_gpu())
+    GTEST_SKIP() << "no XPU device";
+  struct Case { const char* tiling; dim_t m, n, k; bool trans_b; };
+  const std::vector<Case> cases = {
+    {"thin_q_deep", 4, 64, 1024, true},
+    {"thin_q", 4, 64, 256, true},
+    {"thin_q_short", 4, 64, 64, true},
+    {"thin_r", 1, 64, 512, false},
+    {"thin_r_short", 1, 64, 64, false},
+    {"medium", 64, 64, 512, false},
+    {"large", 8192, 128, 64, false},
+    {"large_tiled", 1024, 2048, 64, false},
+  };
+
+  // Runs C = A * op(B) inside an attempt, with every input element set to value, and
+  // returns the GEMM fault bits it left.
+  auto run = [](const Case& c, DataType dtype, float value) -> uint32_t {
+    const Shape b_shape = c.trans_b ? Shape{c.n, c.k} : Shape{c.k, c.n};
+    const StorageView a = StorageView({c.m, c.k}, value).to(dtype).to(Device::XPU);
+    const StorageView b = StorageView(b_shape, value).to(dtype).to(Device::XPU);
+    StorageView out(dtype, Device::XPU);
+    fault_recovery::Attempt attempt(fault_recovery::Mode::Final);
+    ops::Gemm(1.f, 0.f, false, c.trans_b)(a, b, out);
+    attempt.finish();
+    EXPECT_EQ(attempt.faulted(), attempt.gemm() != 0);
+    return attempt.gemm();
+  };
+  auto name = [](uint32_t bits) {
+    std::string names;
+    for (unsigned bit = 0; bit < 32; ++bit)
+      if (bits & (uint32_t(1) << bit))
+        names += std::string(names.empty() ? "" : ",") + xpu::xmx_tiling_name(bit);
+    return names;
+  };
+
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.tiling);
+    // 300 * 300 is past float16's largest value in every product.
+    EXPECT_EQ(name(run(c, DataType::FLOAT16, 300.f)), c.tiling);
+    EXPECT_EQ(run(c, DataType::FLOAT16, 0.01f), 0u);
+    // float32 overflows at 1e30 * 1e30. Its tilings differ from float16's, so only the
+    // flag is checked.
+    EXPECT_NE(run(c, DataType::FLOAT32, 1e30f), 0u);
+    EXPECT_EQ(run(c, DataType::FLOAT32, 0.01f), 0u);
   }
 }
 

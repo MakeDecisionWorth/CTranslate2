@@ -67,9 +67,10 @@ namespace ctranslate2 {
 
       // XPU fault recovery (src/fault_recovery.h), empty when this item's batch was
       // computed once. The reason it was computed again: "nan" (this item's scores held a
-      // NaN or +Inf), "maxlen" or "repeat" (this item reached the length limit or loops,
-      // so the batch was computed a second time to compare), or "mismatch" (the second
-      // computation changed this item's tokens).
+      // NaN or +Inf), "gemm" (a GEMM of the batch stored a non-finite value, which cannot
+      // be traced to one item), "maxlen" or "repeat" (this item reached the length limit
+      // or loops, so the batch was computed a second time to compare), or "mismatch" (the
+      // second computation changed this item's tokens).
       std::string recovery_reason;
       // How many times the batch was computed in all.
       size_t recovery_attempts = 0;

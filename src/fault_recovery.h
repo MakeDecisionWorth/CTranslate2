@@ -1,18 +1,28 @@
 #pragma once
 
 // Recovery from the silent wrong results an Intel Arc card can produce (see the
-// CT2_XPU_BACKEND notes in src/xpu/utils.cc). Every such failure diagnosed so far was a
-// decoding step whose scores came out NaN or +Inf in memory, and running the same input
-// again gave the right result. So a model that opts in wraps its work in run(): the
-// searches inside check every step's scores on the device, a step holding a NaN or +Inf
-// throws FaultDetected, and run() computes it all again from the same inputs. The kernels
-// are deterministic, so the recomputed result is the one a clean run gives.
+// CT2_XPU_BACKEND notes in src/xpu/utils.cc). The cause, found in 2026-11: a DPAS
+// instruction of the XMX GEMM that sometimes runs with the wrong source operands, so one
+// tile of a GEMM's output comes out wrong - nearly always far out of range, so that it is
+// NaN or Inf once stored as float16. Running the same input again gives the right result.
+// So a model that opts in wraps its work in run(), and two checks inside it watch for that:
 //
-// The check is one kernel per step, read back where the step already waits for its top-k,
-// so it adds no synchronization point. Searches outside run() are not checked.
+// - Every XMX GEMM inside an attempt flags an output it stores as NaN or +-Inf (for
+//   float16, also a value that overflowed on the way). Only the GEMM can see it: a bad
+//   attention score is a -Inf or a huge finite value, which the softmax turns into a 0 or
+//   a one-hot row that looks normal.
+// - The searches inside check every step's scores for a NaN or +Inf, by batch item.
+//
+// Either throws FaultDetected, and run() computes it all again from the same inputs. The
+// kernels are deterministic, so the recomputed result is the one a clean run gives.
+//
+// The flags are read back where a step already waits for its top-k, and once more when an
+// attempt finishes, so they add no synchronization point inside the work. Work outside
+// run() is not checked.
 //
 // CT2_XPU_RECOVERY=0 turns all of it off.
 
+#include <cstdint>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -27,15 +37,30 @@ namespace ctranslate2 {
     // Whether models on this device check and recompute: XPU only, unless disabled.
     bool enabled(Device device);
 
+    // What one check found: whether the checked values held a NaN or +Inf, and in which
+    // batch items when that is known; and the bits of the GEMM tilings that flagged an
+    // output (device::gemm_fault_word). A GEMM fault cannot be traced to batch items, so
+    // it concerns the whole batch.
+    struct Finding {
+      bool values = false;
+      std::vector<dim_t> rows;
+      uint32_t gemm = 0;
+      bool empty() const {
+        return !values && gemm == 0;
+      }
+    };
+
     class FaultDetected : public std::runtime_error {
     public:
-      FaultDetected(const std::string& where, dim_t step, const std::vector<dim_t>& rows);
-      // The batch items whose values were flagged, when known.
+      FaultDetected(const std::string& where, dim_t step, const Finding& finding);
       const std::vector<dim_t>& rows() const {
-        return _rows;
+        return _finding.rows;
+      }
+      uint32_t gemm() const {
+        return _finding.gemm;
       }
     private:
-      std::vector<dim_t> _rows;
+      Finding _finding;
     };
 
     // How the work inside an attempt is checked.
@@ -45,7 +70,8 @@ namespace ctranslate2 {
                 // the last attempt, whose result is returned whatever it holds
     };
 
-    // Marks the extent of one attempt on the calling thread.
+    // Marks the extent of one attempt on the calling thread. Clears the GEMM fault flags
+    // on the way in.
     class Attempt {
     public:
       explicit Attempt(Mode mode);
@@ -53,17 +79,24 @@ namespace ctranslate2 {
       Attempt(const Attempt&) = delete;
       Attempt& operator=(const Attempt&) = delete;
 
-      // Whether a check failed during this attempt, and in which batch items. Only Final
-      // attempts get to look.
+      // Reads the GEMM fault flags one last time, for GEMMs that ran after the last check,
+      // and reports what they hold. Waits for the device. Call it when the work is done.
+      void finish();
+
+      // Whether a check failed during this attempt, and in which batch items, or in a
+      // GEMM. Only Final attempts get to look, after finish().
       bool faulted() const {
         return _faulted;
       }
       const std::vector<dim_t>& rows() const {
         return _rows;
       }
+      uint32_t gemm() const {
+        return _gemm;
+      }
 
       // A check failed: throws in Checked mode, records it in Final mode.
-      void report(const std::string& where, dim_t step, const std::vector<dim_t>& rows);
+      void report(const std::string& where, dim_t step, const Finding& finding);
 
       static Attempt* current();
 
@@ -72,6 +105,7 @@ namespace ctranslate2 {
       Attempt* _previous;
       bool _faulted = false;
       std::vector<dim_t> _rows;
+      uint32_t _gemm = 0;
     };
 
     // Checks the steps of one search. Inert unless the calling thread is inside an
@@ -92,8 +126,9 @@ namespace ctranslate2 {
       dim_t _rows = 0;
     };
 
-    // Inside an attempt, checks x for a NaN or +Inf anywhere and reports it to the
-    // attempt. Waits for the result. Does nothing outside an attempt or off the XPU.
+    // Inside an attempt, checks x for a NaN or +Inf anywhere, reads the GEMM fault flags,
+    // and reports either to the attempt. Waits for the result. Does nothing outside an
+    // attempt or off the XPU.
     void check(const StorageView& x, const char* where);
 
     // The loop and length check on a finished hypothesis: "maxlen" when it reached
@@ -118,6 +153,7 @@ namespace ctranslate2 {
     struct Report {
       size_t attempts = 0;      // computations in all
       std::vector<dim_t> rows;  // batch items flagged in any of them (may repeat)
+      bool gemm = false;        // a GEMM was flagged in any of them: the whole batch
       bool unrecovered = false; // the Final attempt was faulty too
     };
 
@@ -140,12 +176,14 @@ namespace ctranslate2 {
         try {
           Attempt scope(Mode::Checked);
           Result result = fn();
+          scope.finish();
           if (attempt > 1)
             log_recovered(std::string(what) + ": attempt " + std::to_string(attempt)
                           + " came out clean");
           return result;
         } catch (const FaultDetected& e) {
           r.rows.insert(r.rows.end(), e.rows().begin(), e.rows().end());
+          r.gemm = r.gemm || e.gemm() != 0;
           log_detail(std::string(what) + ": attempt " + std::to_string(attempt) + ": "
                      + e.what());
         }
@@ -153,7 +191,9 @@ namespace ctranslate2 {
       ++r.attempts;
       Attempt scope(Mode::Final);
       Result result = fn();
+      scope.finish();
       r.rows.insert(r.rows.end(), scope.rows().begin(), scope.rows().end());
+      r.gemm = r.gemm || scope.gemm() != 0;
       if (scope.faulted()) {
         r.unrecovered = true;
         log_unrecovered(std::string(what) + ": still faulty after "
@@ -166,21 +206,33 @@ namespace ctranslate2 {
       return result;
     }
 
-    // Test hooks, read from the environment. Searches and check() calls inside attempts
-    // count from 1.
+    // Test hooks, read from the environment. Searches, check() calls and GEMMs inside
+    // attempts count from 1.
     //   CT2_XPU_TEST_INJECT_NAN=3,5      writes a NaN into row 0 of step 2 of searches 3, 5
     //   CT2_XPU_TEST_INJECT_NAN_CHECK=1  writes a NaN into what check() call 1 checks
+    //   CT2_XPU_TEST_INJECT_GEMM=40      flags GEMM 40 as faulty (bit 31 of the GEMM word)
     //   CT2_XPU_TEST_SUSPECT=1           treats every finished batch as suspicious
     //   CT2_XPU_TEST_PERTURB=4           asks to change search 4's result (the model does)
     bool test_perturb_last_search();
+    // Counts one GEMM inside an attempt; whether CT2_XPU_TEST_INJECT_GEMM lists it.
+    bool test_inject_gemm();
 
     // The device side, in xpu/fault_check.cc.
     namespace device {
       // Sets the bit of every row of the rows x cols tensor at data that holds a NaN or
       // +Inf, in a flag buffer owned by the calling thread. Nothing waits.
       void enqueue_check(const void* data, DataType dtype, dim_t rows, dim_t cols);
-      // Reads and clears the flags of the first rows rows, and returns the flagged ones.
-      std::vector<dim_t> collect(dim_t rows);
+      // Reads and clears the flags of the first rows rows (none when rows is 0) and the
+      // GEMM fault word, with one wait.
+      Finding collect(dim_t rows);
+      // The device word, owned by the calling thread, in which an XMX GEMM sets its
+      // tiling's bit when it stores a non-finite output. nullptr outside an attempt: the
+      // GEMM then does not check. Each call counts as one GEMM for the test hook.
+      uint32_t* gemm_fault_word();
+      // Zeroes it. Nothing waits.
+      void clear_gemm_fault_word();
+      // The tilings named by the bits of a GEMM fault word, as "thin_r, medium".
+      std::string describe_gemm(uint32_t bits);
       // Writes a NaN into the first element of data.
       void inject_nan(void* data, DataType dtype);
       // While a Final attempt runs, every launch waits for the previous one.

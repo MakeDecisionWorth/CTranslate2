@@ -10,6 +10,7 @@
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 
 #include "ctranslate2/allocator.h"
+#include "fault_recovery.h"
 #include "utils.h"
 
 namespace ctranslate2 {
@@ -94,7 +95,34 @@ namespace ctranslate2 {
         // Tiles per row of the tile-major copies (see TiledL in run()): k steps in L,
         // TN-wide column tiles in Rt.
         size_t ktiles, qtiles;
+        // Where a non-finite output is flagged, and with which bit; nullptr: unchecked.
+        uint32_t* fault = nullptr;
+        uint32_t fault_bit = 0;
       };
+
+      // Whether v, as stored, is NaN or +-Inf. A float16 value that overflowed is +-Inf by
+      // then. Tested on the bits: the SYCL sources build with the fast floating point
+      // model, under which a test on the value can be compiled away.
+      template <typename T>
+      inline bool non_finite(T v) {
+        if constexpr (std::is_same_v<T, float>)
+          return (::sycl::bit_cast<uint32_t>(v) & 0x7FFFFFFFu) >= 0x7F800000u;
+        else
+          return (::sycl::bit_cast<uint16_t>(v) & 0x7FFFu) >= 0x7C00u;
+      }
+
+      // Stores an output element, and flags it when it is not finite.
+      template <typename T>
+      inline void store(const Problem& p, T* where, float value) {
+        const T out = static_cast<T>(value);
+        *where = out;
+        if (p.fault && non_finite(out))
+          ::sycl::atomic_ref<uint32_t,
+                             ::sycl::memory_order::relaxed,
+                             ::sycl::memory_scope::device,
+                             ::sycl::access::address_space::global_space>(*p.fault)
+            .fetch_or(p.fault_bit);
+      }
 
       template <typename Tm>
       inline ::sycl::multi_ptr<const Tm, ::sycl::access::address_space::global_space,
@@ -290,7 +318,7 @@ namespace ctranslate2 {
                         const size_t ci = TransposeOut ? pq * p.ld_c + pr : pr * p.ld_c + pq;
                         // beta == 0 must not read C: it is allowed to be uninitialised.
                         const float prev = (p.beta == 0.0f) ? 0.0f : static_cast<float>(cb[ci]);
-                        cb[ci] = static_cast<T>(p.alpha * slot[rr * TN + qq] + p.beta * prev);
+                        store(p, cb + ci, p.alpha * slot[rr * TN + qq] + p.beta * prev);
                       }
                     }
                     // The next tile overwrites the slot.
@@ -325,9 +353,10 @@ namespace ctranslate2 {
                   sum += partial[(block * SPLIT_K + s) * BLOCK + rr * COLS + qq];
                 T* cb = c + bi * p.stride_c;
                 const size_t ci = TransposeOut ? pq * p.ld_c + pr : pr * p.ld_c + pq;
-                // beta == 0 must not read C: it is allowed to be uninitialised.
+                // beta == 0 must not read C: it is allowed to be uninitialised. store()
+                // checks the sum of the shares, as stored.
                 const float prev = (p.beta == 0.0f) ? 0.0f : static_cast<float>(cb[ci]);
-                cb[ci] = static_cast<T>(p.alpha * sum + p.beta * prev);
+                store(p, cb + ci, p.alpha * sum + p.beta * prev);
               }
             });
         };
@@ -677,6 +706,8 @@ namespace ctranslate2 {
         const size_t Qp = round_up(p.Q, wg_cols(config, Split));
         p.ktiles = Kp / TK;
         p.qtiles = Qp / TN;
+        p.fault = fault_recovery::device::gemm_fault_word();
+        p.fault_bit = uint32_t(1) << static_cast<unsigned>(config);
 
         if (config == Config::large_tiled) {
           // Both operands copied tile-major, so that every load is a whole request (see
@@ -753,6 +784,15 @@ namespace ctranslate2 {
                                     reinterpret_cast<const half*>(b), ldb, strideb,
                                     beta, reinterpret_cast<half*>(c), ldc, stridec,
                                     batch_size);
+    }
+
+    const char* xmx_tiling_name(unsigned bit) {
+      // In the order of Config.
+      static const char* const names[] = {
+        "thin_q_deep", "thin_q", "thin_q_short", "thin_r", "thin_r_short",
+        "medium", "large", "large_tiled",
+      };
+      return bit < sizeof (names) / sizeof (names[0]) ? names[bit] : "unknown";
     }
 
     void xmx_split_float32(const float* src, float* dst, dim_t count) {

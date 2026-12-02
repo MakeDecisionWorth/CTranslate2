@@ -130,7 +130,8 @@ namespace ctranslate2 {
                       "Probability of the no speech token (0 if :obj:`return_no_speech_prob` was disabled).")
         .def_readonly("recovery_reason", &models::WhisperGenerationResult::recovery_reason,
                       "On an XPU device, why this item's batch was computed again: "
-                      "``nan``, ``maxlen``, ``repeat`` or ``mismatch`` (empty if it was not).")
+                      "``nan``, ``gemm``, ``maxlen``, ``repeat`` or ``mismatch`` "
+                      "(empty if it was not).")
         .def_readonly("recovery_attempts", &models::WhisperGenerationResult::recovery_attempts,
                       "How many times the batch was computed in all (0 if only once).")
         .def_readonly("recovery_outcome", &models::WhisperGenerationResult::recovery_outcome,
