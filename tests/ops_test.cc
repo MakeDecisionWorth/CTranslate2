@@ -4254,6 +4254,30 @@ TEST(XpuGemmTest, PackedFloat32Weight) {
   }
 }
 
+// A float16 softmax rarely sums to exactly 1. The XPU's draw is scaled to the row's total
+// and only a token with a nonzero probability can be drawn: not the last token when the
+// row falls short of 1 (here 0.99, so about 1% of draws), nor the first when the draw is 0.
+TEST(XpuMultinomialTest, NeverDrawsZeroProbabilities) {
+  if (!xpu::has_gpu())
+    GTEST_SKIP() << "no XPU device";
+  const dim_t rows = 4096;
+  std::vector<float> probs;
+  for (dim_t i = 0; i < rows; ++i)
+    probs.insert(probs.end(), {0.f, 0.5f, 0.49f, 0.f});
+  const StorageView input({rows, 4}, probs);
+  for (const DataType dtype : {DataType::FLOAT32, DataType::FLOAT16}) {
+    StorageView output(DataType::INT32, Device::XPU);
+    ops::Multinomial(1)(input.to(dtype).to(Device::XPU), output);
+    const StorageView host = output.to(Device::CPU);
+    dim_t bad = 0;
+    for (dim_t i = 0; i < host.size(); ++i) {
+      const int32_t token = host.data<int32_t>()[i];
+      bad += (token != 1 && token != 2);
+    }
+    EXPECT_EQ(bad, 0) << "dtype " << dtype_name(dtype);
+  }
+}
+
 // Inside a fault_recovery attempt, every XMX GEMM flags an output it stores as NaN or
 // +-Inf, with the bit of its tiling: float16 overflow included, after split-K's shares are
 // summed, and in the float32 GEMM. A clean GEMM flags nothing. Each shape is meant to

@@ -168,11 +168,11 @@ namespace ctranslate2 {
           for (void* ptr : entry.second) {
             ::sycl::free(ptr, queue);
             _device_bytes -= entry.first.second;
+            _cached_bytes -= entry.first.second;  // per block: a wait above may throw
             _allocations.erase(ptr);
           }
           entry.second.clear();
         }
-        _cached_bytes = 0;
       }
 
     private:

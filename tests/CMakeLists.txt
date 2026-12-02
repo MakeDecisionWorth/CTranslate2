@@ -104,8 +104,9 @@ elseif(WITH_HIP)
 endif()
 
 if(WITH_SYCL)
-  # ops_test.cc includes xpu/utils.h for the concurrency tests, and the SYCL headers are
-  # only on the include path when -fsycl is given.
-  set_source_files_properties(ops_test.cc PROPERTIES COMPILE_OPTIONS "${SYCL_COMPILE_OPTIONS}")
+  # These tests include xpu/utils.h, and the SYCL headers are only on the include path
+  # when -fsycl is given (the Windows driver finds them anyway, Linux's does not).
+  set_source_files_properties(ops_test.cc attention_test.cc
+    PROPERTIES COMPILE_OPTIONS "${SYCL_COMPILE_OPTIONS}")
   target_link_options(ctranslate2_test PRIVATE ${SYCL_LINK_OPTIONS})
 endif()

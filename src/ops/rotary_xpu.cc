@@ -45,7 +45,8 @@ namespace ctranslate2 {
                      const size_t row = item.get_group(0);
                      const size_t lid = item.get_local_id(0);
 
-                     const size_t time = transpose ? row % n_time : row / n_head;
+                     // Rows are [batch, heads, time] transposed, else [batch, time, heads].
+                     const size_t time = transpose ? row % n_time : (row / n_head) % n_time;
 
                      const auto* xr = x + row * n_depth;
                      auto* yr = y + row * n_depth;

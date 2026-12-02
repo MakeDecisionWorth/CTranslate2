@@ -60,9 +60,10 @@ namespace ctranslate2 {
     // complete on return. See the definition for why it is not a plain memcpy.
     void copy_from_host(void* dst, const void* src, size_t bytes);
 
-    void synchronize_device();
     void synchronize_queue();
-    void destroy_queue();
+    // Logs a failure instead of throwing it, for destructors and for a worker waiting
+    // between jobs. Returns whether the queue drained cleanly.
+    bool synchronize_queue_nothrow();
 
     // Pass -1 to query the current device.
     bool gpu_supports_float16(int device = -1);

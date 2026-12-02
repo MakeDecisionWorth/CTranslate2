@@ -16,14 +16,23 @@
 namespace ctranslate2 {
   namespace xpu {
 
+    // Intel's devices of one backend. Another vendor's OpenCL GPU (an AMD iGPU, say) is no
+    // target for these kernels, and one broken platform must not hide the others.
     static std::vector<::sycl::device> devices_of(::sycl::backend backend,
                                                   ::sycl::info::device_type type) {
+      constexpr uint32_t intel = 0x8086;
       std::vector<::sycl::device> devices;
       for (const auto& platform : ::sycl::platform::get_platforms()) {
         if (platform.get_backend() != backend)
           continue;
-        for (const auto& device : platform.get_devices(type))
-          devices.emplace_back(device);
+        try {
+          for (const auto& device : platform.get_devices(type))
+            if (device.get_info<::sycl::info::device::vendor_id>() == intel)
+              devices.emplace_back(device);
+        } catch (const ::sycl::exception& e) {
+          spdlog::warn("Skipping SYCL platform {}: {}",
+                       platform.get_info<::sycl::info::platform::name>(), e.what());
+        }
       }
       return devices;
     }
@@ -169,7 +178,8 @@ namespace ctranslate2 {
     //
     // Sharing one queue serializes the threads working on a device, which costs nothing
     // for a single model replica and is the price of the allocator's invariant holding.
-    // Queues are kept alive for the process lifetime unless destroy_queue() is called.
+    // Queues are kept for the process lifetime, like the contexts: a worker thread that
+    // finishes must not destroy one that other threads are still submitting to.
     static std::mutex& queue_mutex() {
       static std::mutex mutex;
       return mutex;
@@ -262,21 +272,18 @@ namespace ctranslate2 {
       }
     }
 
-    void synchronize_device() {
-      SYCL_CHECK(get_queue().wait_and_throw());
-    }
-
     void synchronize_queue() {
       SYCL_CHECK(get_queue().wait_and_throw());
     }
 
-    // Teardown only: the queues are shared now, so this invalidates references other
-    // threads may still be holding. Callers have to have stopped using the device.
-    void destroy_queue() {
-      const std::lock_guard<std::mutex> lock(queue_mutex());
-      for (auto& entry : queue_cache())
-        entry.second->wait_and_throw();
-      queue_cache().clear();
+    bool synchronize_queue_nothrow() {
+      try {
+        synchronize_queue();
+        return true;
+      } catch (const std::exception& e) {
+        spdlog::error("XPU synchronization failed: {}", e.what());
+        return false;
+      }
     }
 
     bool gpu_supports_float16(int device) {

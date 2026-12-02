@@ -60,10 +60,25 @@ namespace ctranslate2 {
                      auto group = item.get_group();
 
                      const auto* pr = probs + row * n;
-                     const float target = u[row];
 
+                     // The draw is scaled to the row's total: a float16 softmax rarely
+                     // sums to exactly 1, and a draw past the total would otherwise fall
+                     // off the end onto the last token, whatever its probability.
+                     float total = 0.f;
+                     for (size_t offset = 0; offset < n;
+                          offset += multinomial_work_group_size) {
+                       const size_t i = offset + lid;
+                       const float prob = i < n ? static_cast<float>(pr[i]) : 0.f;
+                       total += ::sycl::reduce_over_group(group, prob, ::sycl::plus<float>());
+                     }
+                     const float target = u[row] * total;
+
+                     // Only a token with a nonzero probability can be drawn (a draw of 0
+                     // must not pick a suppressed first token); if rounding leaves none,
+                     // the last such token is.
                      float running = 0.f;
-                     int32_t candidate = classes - 1;
+                     int32_t candidate = classes;
+                     int32_t last = -1;
 
                      for (size_t offset = 0; offset < n;
                           offset += multinomial_work_group_size) {
@@ -76,9 +91,11 @@ namespace ctranslate2 {
                        const float tile_total =
                          ::sycl::reduce_over_group(group, prob, ::sycl::plus<float>());
 
-                       if (i < n && running + scan >= target
-                           && static_cast<int32_t>(i) < candidate)
-                         candidate = static_cast<int32_t>(i);
+                       if (i < n && prob > 0.f) {
+                         if (running + scan > target && static_cast<int32_t>(i) < candidate)
+                           candidate = static_cast<int32_t>(i);
+                         last = static_cast<int32_t>(i);
+                       }
 
                        running += tile_total;
                      }
@@ -86,8 +103,12 @@ namespace ctranslate2 {
                      const int32_t first =
                        ::sycl::reduce_over_group(group, candidate,
                                                  ::sycl::minimum<int32_t>());
+                     const int32_t last_nonzero =
+                       ::sycl::reduce_over_group(group, last, ::sycl::maximum<int32_t>());
                      if (lid == 0)
-                       out[row] = first;
+                       out[row] = first < classes ? first
+                                : last_nonzero >= 0 ? last_nonzero
+                                : classes - 1;
                    }));
     }
 

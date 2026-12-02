@@ -183,7 +183,9 @@ namespace ctranslate2 {
 #ifdef CT2_WITH_SYCL
     if (device == Device::XPU) {
       const ScopedDeviceSetter scoped_device_setter(device, index);
-      xpu::synchronize_device();
+      // Called from ~Model, which cannot throw: a device error that surfaces in this
+      // wait is logged, as MPS does below.
+      xpu::synchronize_queue_nothrow();
       return;
     }
 #endif
@@ -229,6 +231,12 @@ namespace ctranslate2 {
       return;
     }
 #endif
+#ifdef CT2_WITH_SYCL
+    if (device == Device::XPU) {
+      xpu::synchronize_queue_nothrow();
+      return;
+    }
+#endif
     synchronize_stream(device);
   }
 
@@ -237,10 +245,8 @@ namespace ctranslate2 {
     if (device == Device::CUDA)
       cuda::free_curand_states();
 #endif
-#ifdef CT2_WITH_SYCL
-    if (device == Device::XPU)
-      xpu::destroy_queue();
-#endif
+    // Nothing for the XPU: its queue is shared by every thread working on the device and
+    // lives as long as the process, so a worker that finishes must leave it alone.
 
 #if defined(CT2_WITH_RUY) && defined(_WIN32)
     if (device == Device::CPU) {

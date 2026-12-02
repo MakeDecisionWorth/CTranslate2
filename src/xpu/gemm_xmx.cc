@@ -63,9 +63,14 @@ namespace ctranslate2 {
       constexpr size_t LOAD_ALIGN = 8;
 
       void check_device_has_xmx() {
-        static const bool supported =
-          get_queue().get_device().has(::sycl::aspect::ext_intel_matrix);
-        if (!supported)
+        // Per device: an Intel iGPU without XMX can sit next to an Arc card that has them.
+        static const std::vector<bool> supported = [] {
+          std::vector<bool> has;
+          for (const auto& device : get_devices())
+            has.push_back(device.has(::sycl::aspect::ext_intel_matrix));
+          return has;
+        }();
+        if (!supported.at(get_device_index()))
           THROW_RUNTIME_ERROR("This XPU device has no XMX matrix engines, which every "
                               "float16 and float32 GEMM on it runs on");
       }
