@@ -796,9 +796,13 @@ namespace ctranslate2 {
             }
           }
 
-          std::unique_ptr<StorageView> heads_to_select = get_layer_alignment_heads(l, batch_size);
+          // Only when the attention is returned: the head indices are copied to the device,
+          // which on some devices (the XPU) waits for the copy in the middle of every step.
+          std::unique_ptr<StorageView> heads_to_select;
+          if (attention)
+            heads_to_select = get_layer_alignment_heads(l, batch_size);
           std::unique_ptr<StorageView> layer_attention;
-          if (attention && heads_to_select)
+          if (heads_to_select)
             layer_attention = std::make_unique<StorageView>(dtype, device);
 
           dim_t offset = _sliding_window * i + step;
