@@ -110,8 +110,8 @@ namespace ctranslate2 {
     }
     case Device::XPU: {
 #ifdef CT2_WITH_SYCL
-      static const bool allow_bfloat16 = read_bool_from_env("CT2_SYCL_ALLOW_BF16");
-      return allow_bfloat16 || xpu::gpu_supports_bfloat16(device_index);
+      // No override as CUDA has: the XPU has no bfloat16 GEMM to force onto.
+      return xpu::gpu_supports_bfloat16(device_index);
 #else
       (void)device_index;
       return false;
@@ -144,8 +144,8 @@ namespace ctranslate2 {
     }
     case Device::XPU: {
 #ifdef CT2_WITH_SYCL
-      static const bool allow_float16 = read_bool_from_env("CT2_SYCL_ALLOW_FP16");
-      return allow_float16 || xpu::gpu_supports_float16(device_index);
+      // No override as CUDA has: a device without the fp16 aspect cannot run the kernels.
+      return xpu::gpu_supports_float16(device_index);
 #else
       (void)device_index;
       return false;
@@ -449,8 +449,8 @@ namespace ctranslate2 {
         return 8;
     }
 #endif
-    // Device::XPU keeps the default of 1 until the SYCL GEMM path is tuned for the
-    // XMX systolic array.
+    // Device::XPU keeps the default of 1: padding the vocabulary to a multiple of the XMX
+    // tile has not been measured against the XMX GEMM's own edge handling.
     (void)compute_type;
     (void)device;
     (void)device_index;

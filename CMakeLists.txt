@@ -330,22 +330,18 @@ set(SYCL_SOURCES
   src/xpu/allocator.cc
   src/xpu/fault_check.cc
   src/xpu/gemm_xmx.cc
-  src/xpu/ops_stubs.cc
   src/xpu/primitives.cc
   src/xpu/utils.cc
   src/ops/alibi_add_xpu.cc
-  src/ops/bias_add_xpu.cc
   src/ops/concat_split_slide_xpu.cc
   src/ops/conv1d_xpu.cc
   src/ops/dequantize_xpu.cc
-  src/ops/flash_attention_xpu.cc
   src/ops/gather_xpu.cc
   src/ops/gumbel_max_xpu.cc
   src/ops/layer_norm_xpu.cc
   src/ops/mean_xpu.cc
   src/ops/median_filter_xpu.cc
   src/ops/multinomial_xpu.cc
-  src/ops/nccl_ops_xpu.cc
   src/ops/quantize_xpu.cc
   src/ops/rms_norm_xpu.cc
   src/ops/rotary_xpu.cc
@@ -353,9 +349,11 @@ set(SYCL_SOURCES
   src/ops/tile_xpu.cc
   src/ops/topk_xpu.cc
   src/ops/topp_mask_xpu.cc
-  src/ops/awq/gemm_xpu.cc
-  src/ops/awq/gemv_xpu.cc
-  src/ops/awq/dequantize_xpu.cc
+)
+# XPU sources with no device code and no SYCL header: plain C++, compiled without -fsycl.
+set(XPU_HOST_SOURCES
+  src/xpu/ops_stubs.cc
+  src/ops/bias_add_xpu.cc
 )
 set(LIBRARIES
   ${CMAKE_THREAD_LIBS_INIT}
@@ -971,6 +969,7 @@ elseif(WITH_SYCL)
   add_library(${PROJECT_NAME}
     ${SOURCES}
     ${SYCL_SOURCES}
+    ${XPU_HOST_SOURCES}
   )
 
   target_link_options(${PROJECT_NAME} PRIVATE ${SYCL_LINK_OPTIONS})

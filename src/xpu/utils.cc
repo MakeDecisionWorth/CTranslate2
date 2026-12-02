@@ -53,26 +53,16 @@ namespace ctranslate2 {
                            : ::sycl::info::device_type::gpu);
 
       // CT2_XPU_BACKEND picks the runtime the kernels are submitted through: "opencl"
-      // (the default) or "level_zero". Level Zero is ~15% faster, but on an Arc A770
-      // (driver 32.0.101.9034, natively and under WSL) some of its decodes silently go
-      // wrong while the card's media engine is busy - hardware video decode or encode,
-      // such as ffmpeg, a Discord stream or a Parsec session streaming the card. The
-      // result is a beam steered into a repetition loop or a different transcript, with
-      // no error anywhere, about one decode in 9 to 15 under a video decode. Compositing
-      // and 3d work alone (a desktop, a game, OBS capture) did not trigger it, and the
-      // same binary through OpenCL, on the same card under the same load, was clean
-      // (0 of 112 against 13 of 110). A card that drives no display is at lower risk but
-      // went wrong once under heavy decoding too.
-      //
-      // Most Level Zero settings tried changed nothing: the copy engine, immediate or
-      // driver in-order command lists, the v2 adapter, and the allocator's REUSE_FIFO
-      // order. CT2_XPU_SYNC=1 avoided it in a short test (0 of 32), and SYNC_ON_REUSE left
-      // 1 of 42, but at 4.5x and 3.3x the decode time, slower than OpenCL. Whether those
-      // fill in missing synchronization or only change the timing is not known. Where it
-      // goes wrong is not known either: the encoder showed no error in 1179 bit-exact
-      // comparisons that alternated two inputs, against 6 wrong in 58 decodes in the same
-      // runs, but a decode launches far more kernels. A wrong transcript nobody notices
-      // is worse than a slower one, so OpenCL is the default.
+      // (the default) or "level_zero". Level Zero is ~15% faster, but on Arc A750 and A770
+      // cards its results silently go wrong now and then while the card's video engine
+      // goes in and out of use - hardware video decode or encode, such as ffmpeg, a
+      // Discord stream or a Parsec session streaming the card. One instruction of an XMX
+      // GEMM (a DPAS) then runs with the wrong source operands, mostly in a kernel that
+      // starts a command list submitted behind a running one, and a tile of the GEMM's
+      // output comes out wrong (reported as intel/compute-runtime#1070). Without
+      // protection that was up to one decode in two under small video streams. OpenCL is
+      // hit about ten times less often, and fault_recovery.h detects and recomputes what
+      // is still hit, so OpenCL is the default.
       const std::string backend = read_string_from_env("CT2_XPU_BACKEND", "opencl");
       if (backend != "opencl" && backend != "level_zero")
         throw std::invalid_argument("Invalid CT2_XPU_BACKEND: " + backend
@@ -214,13 +204,11 @@ namespace ctranslate2 {
           },
           ::sycl::property::queue::in_order());
 
-        static std::once_flag log_once_flag;
-        std::call_once(log_once_flag, [&device]() {
-          spdlog::info("Using SYCL device: {} ({})",
-                       device.get_info<::sycl::info::device::name>(),
-                       device.get_backend() == ::sycl::backend::opencl ? "OpenCL"
-                       : "Level Zero");
-        });
+        // Once per device: this block only runs when the device's queue is created.
+        spdlog::info("Using SYCL device: {} ({})",
+                     device.get_info<::sycl::info::device::name>(),
+                     device.get_backend() == ::sycl::backend::opencl ? "OpenCL"
+                     : "Level Zero");
 
         it = cache.emplace(index, std::move(queue)).first;
       }
@@ -241,22 +229,6 @@ namespace ctranslate2 {
 
     void pop_forced_sync() {
       forced_sync.fetch_sub(1);
-    }
-
-    bool check_bounds() {
-      static const bool check = read_bool_from_env("CT2_XPU_CHECK_BOUNDS", false);
-      return check;
-    }
-
-    int32_t* bounds_report() {
-      static int32_t* report = [] {
-        auto& queue = get_queue();
-        auto* buffer = ::sycl::malloc_shared<int32_t>(4, queue);
-        if (buffer)
-          std::fill(buffer, buffer + 4, 0);
-        return buffer;
-      }();
-      return report;
     }
 
     // Copies to the device go through a USM host buffer instead of straight from the
@@ -325,12 +297,6 @@ namespace ctranslate2 {
       // int8), so that resolve_compute_type() falls back to a float type instead of
       // selecting a quantized path with no kernels behind it.
       return false;
-    }
-
-    std::string device_name(int device) {
-      if (!has_gpu())
-        return "";
-      return resolve_device(device).get_info<::sycl::info::device::name>();
     }
 
   }

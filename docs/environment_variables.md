@@ -174,7 +174,7 @@ Select the SYCL backend used to run on Intel GPUs (`device="xpu"`):
 * `opencl` (default)
 * `level_zero`
 
-Level Zero is about 15% faster, but on an Intel Arc (Alchemist) GPU some of its decodes have been observed to silently produce wrong output while the same GPU is hardware decoding or encoding video. Each wrong decode is a beam stuck in a repetition loop or a different transcript, with no error reported. This was seen with ffmpeg, a Discord stream and a Parsec session streaming that GPU, and video playing in a browser very likely counts too. With a video decoding on the same GPU, about one decode in 9 to 15 went wrong. A desktop, a game or screen capture without video decoding or encoding did not trigger it, and `opencl` on the same GPU under the same load produced no wrong decodes. A GPU that drives no display is at lower risk, but went wrong once under heavy video decoding as well. No Level Zero setting found avoids this at a usable speed, so use `level_zero` only when nothing else uses the GPU's video engine.
+Level Zero is about 15% faster, but on Intel Arc (Alchemist) GPUs its results silently go wrong now and then while the same GPU's video engine goes in and out of use: hardware video decoding or encoding by ffmpeg, a Discord stream, a Parsec session or, very likely, a browser playing video. One instruction of a matrix-engine GEMM then runs with the wrong operands, so a tile of the GEMM's output comes out wrong (reported as [intel/compute-runtime#1070](https://github.com/intel/compute-runtime/issues/1070)). Without `CT2_XPU_RECOVERY`, up to one Whisper decode in two went wrong under small video streams. A desktop, a game or screen capture alone did not trigger it. `opencl` is hit about ten times less often, which is why it is the default; `CT2_XPU_RECOVERY` detects and recomputes the rest with either backend.
 
 Device indices follow Level Zero's numbering with either backend, so `device_index` refers to the same GPU as in `torch.xpu`.
 
@@ -191,3 +191,7 @@ With `CT2_XPU_RECOVERY_RECHECK` on (the default), a `generate` batch whose outpu
 Recomputations are logged at the info level (`CT2_VERBOSE=1`), with running totals, and each failed check at the debug level.
 
 The test hooks `CT2_XPU_TEST_INJECT_NAN`, `CT2_XPU_TEST_INJECT_NAN_CHECK`, `CT2_XPU_TEST_INJECT_GEMM`, `CT2_XPU_TEST_SUSPECT` and `CT2_XPU_TEST_PERTURB` are described in `src/fault_recovery.h`.
+
+## `CT2_XPU_SYNC`
+
+Wait for the GPU after every kernel launch on an Intel GPU (`device="xpu"`), when set to `1`. A device fault is asynchronous: the launch that caused it returns normally, and the error surfaces later at whichever unrelated call waits next. With this set, the failing launch itself throws, with its source location. It makes everything several times slower, so it is a debugging aid, like `CUDA_LAUNCH_BLOCKING=1`.

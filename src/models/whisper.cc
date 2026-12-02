@@ -284,39 +284,32 @@ namespace ctranslate2 {
       fault_recovery::Report report;
       auto results = fault_recovery::run(device, "generate", attempt, &report);
 
-      // Why each item was computed again, if it was, and with what outcome.
+      // Why each item was computed again, if it was, and with what outcome. An item keeps
+      // the first reason it gets; the reason and the outcome are always set together.
       const size_t batch_size = results.size();
       std::vector<std::string> reason(batch_size), outcome(batch_size);
-      for (const dim_t row : report.rows) {
-        if (row >= 0 && static_cast<size_t>(row) < batch_size) {
-          reason[row] = "nan";
-          outcome[row] = report.unrecovered ? "unrecovered" : "recomputed";
-        }
-      }
-      // A GEMM fault concerns the whole batch.
-      if (report.gemm) {
-        for (size_t i = 0; i < batch_size; ++i) {
-          if (!reason[i].empty())
-            continue;
-          reason[i] = "gemm";
-          outcome[i] = report.unrecovered ? "unrecovered" : "recomputed";
-        }
-      }
-      // Steps of the returned attempt that failed and were computed again on their own.
-      for (const dim_t row : report.step_rows) {
-        if (row >= 0 && static_cast<size_t>(row) < batch_size && reason[row].empty()) {
-          reason[row] = "nan";
-          outcome[row] = "step";
-        }
-      }
-      if (report.step_gemm) {
-        for (size_t i = 0; i < batch_size; ++i) {
-          if (!reason[i].empty())
-            continue;
-          reason[i] = "gemm";
-          outcome[i] = "step";
-        }
-      }
+      const auto mark = [&](const fault_recovery::Report& r) {
+        const std::string done = r.unrecovered ? "unrecovered" : "recomputed";
+        const auto set = [&](const dim_t i, const char* why, const std::string& how) {
+          if (i >= 0 && static_cast<size_t>(i) < batch_size && reason[i].empty()) {
+            reason[i] = why;
+            outcome[i] = how;
+          }
+        };
+        for (const dim_t row : r.rows)
+          set(row, "nan", done);
+        // A GEMM fault concerns the whole batch.
+        if (r.gemm)
+          for (size_t i = 0; i < batch_size; ++i)
+            set(static_cast<dim_t>(i), "gemm", done);
+        // Steps of the returned attempt that failed and were computed again on their own.
+        for (const dim_t row : r.step_rows)
+          set(row, "nan", "step");
+        if (r.step_gemm)
+          for (size_t i = 0; i < batch_size; ++i)
+            set(static_cast<dim_t>(i), "gemm", "step");
+      };
+      mark(report);
       size_t computations = report.attempts;
 
       // A hypothesis that loops or runs to the length limit is what a bad step without a
@@ -346,13 +339,7 @@ namespace ctranslate2 {
           fault_recovery::Report again_report;
           auto again = fault_recovery::run(device, "generate (recheck)", attempt, &again_report);
           computations += again_report.attempts;
-          for (const dim_t row : again_report.rows)
-            if (row >= 0 && static_cast<size_t>(row) < batch_size && reason[row].empty())
-              reason[row] = "nan";
-          if (again_report.gemm)
-            for (size_t i = 0; i < batch_size; ++i)
-              if (reason[i].empty())
-                reason[i] = "gemm";
+          mark(again_report);
 
           const bool same = all_hypotheses(again) == hypotheses;
           std::vector<bool> changed(batch_size, false);

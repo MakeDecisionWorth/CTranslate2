@@ -12,7 +12,7 @@ namespace ctranslate2 {
     void LayerNorm::compute(const StorageView* beta,
                             const StorageView* gamma,
                             const StorageView& input,
-                            const dim_t axis,
+                            const dim_t /*axis*/,
                             const dim_t outer_size,
                             const dim_t axis_size,
                             const dim_t inner_size,

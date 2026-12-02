@@ -156,7 +156,6 @@ namespace ctranslate2 {
         Shape shape;
         DataType dtype;
         Device device;
-        int device_index;
         const void* buffer;
       };
       std::unordered_map<std::string, Entry> _entries;

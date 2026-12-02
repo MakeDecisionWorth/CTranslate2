@@ -14,40 +14,12 @@
 namespace ctranslate2 {
   namespace xpu {
 
-    // Two ways to test the reuse invariant documented on SyclCachingAllocator below.
-    // Both are diagnostics, not features.
-    //
-    // CT2_XPU_NO_REUSE=1 stops handing recycled blocks back out: every allocation is a
-    // fresh sycl::malloc_device, and a freed block is dropped on the floor rather than
-    // kept - it must not reach the free list, or the cache budget would eventually call
-    // clear_cache() and reintroduce both a wait and a path back to the driver. The point
-    // of this mode is that it adds *no synchronization at all*: a wait inserted anywhere
-    // perturbs the timing enough to move the fault to a later window, so a run that only
-    // changed speed proves nothing. The cost is that the footprint grows for the whole
-    // run; watch the high-water mark logged below.
-    //
-    // CT2_XPU_SYNC_ON_REUSE=1 keeps reusing but drains the queue first, so a reused block
-    // cannot be written while an earlier read of it is still pending. Unlike NO_REUSE this
-    // does change the timing, so read its result together with the reuse count.
-    static bool no_reuse() {
-      static const bool value = read_bool_from_env("CT2_XPU_NO_REUSE", false);
-      return value;
-    }
-
+    // CT2_XPU_SYNC_ON_REUSE=1 drains the queue before handing a recycled block back out, so
+    // a reused block cannot be written while an earlier read of it is still pending. A
+    // diagnostic for the reuse invariant documented on SyclCachingAllocator below, not a
+    // feature: it costs a wait per reuse.
     static bool sync_on_reuse() {
       static const bool value = read_bool_from_env("CT2_XPU_SYNC_ON_REUSE", false);
-      return value;
-    }
-
-    // CT2_XPU_REUSE_FIFO=1 hands back the *oldest* freed block of a size class instead of
-    // the newest. The free list is LIFO by default, which is the worst possible order for
-    // the hazard above: the block just released - the one most likely to still have a read
-    // pending on it - is the one handed straight back out. FIFO maximizes the distance
-    // instead, and like NO_REUSE it adds no synchronization and, unlike NO_REUSE, no
-    // memory either. It only means anything when the free list actually holds more than
-    // one block, which is what _shallow_reuses counts.
-    static bool reuse_fifo() {
-      static const bool value = read_bool_from_env("CT2_XPU_REUSE_FIFO", false);
       return value;
     }
 
@@ -77,36 +49,25 @@ namespace ctranslate2 {
         // rounds up to 4 GiB, over its 3.88 GiB.
         size = std::min(bin_size(size), limit);
 
-        if (!no_reuse()) {
-          void* recycled = nullptr;
-          {
-            const std::lock_guard<std::mutex> lock(_mutex);
-            auto it = _free_blocks.find({index, size});
-            if (it != _free_blocks.end() && !it->second.empty()) {
-              auto& blocks = it->second;
-              if (blocks.size() == 1)
-                ++_shallow_reuses;  // FIFO and LIFO pick the same block here.
-              if (reuse_fifo()) {
-                recycled = blocks.front();
-                blocks.erase(blocks.begin());  // Lists are short; the shift is cheaper
-                                               // than changing the container.
-              } else {
-                recycled = blocks.back();
-                blocks.pop_back();
-              }
-              _cached_bytes -= size;
-              ++_reuses;
-            }
+        void* recycled = nullptr;
+        {
+          const std::lock_guard<std::mutex> lock(_mutex);
+          auto it = _free_blocks.find({index, size});
+          if (it != _free_blocks.end() && !it->second.empty()) {
+            recycled = it->second.back();
+            it->second.pop_back();
+            _cached_bytes -= size;
+            ++_reuses;
           }
-          if (recycled) {
-            // Drained outside the lock: a wait can take milliseconds and every other
-            // allocation would queue behind it.
-            if (sync_on_reuse()) {
-              const ScopedDeviceSetter scoped_device_setter(Device::XPU, index);
-              SYCL_CHECK(get_queue().wait_and_throw());
-            }
-            return recycled;
+        }
+        if (recycled) {
+          // Drained outside the lock: a wait can take milliseconds and every other
+          // allocation would queue behind it.
+          if (sync_on_reuse()) {
+            const ScopedDeviceSetter scoped_device_setter(Device::XPU, index);
+            SYCL_CHECK(get_queue().wait_and_throw());
           }
+          return recycled;
         }
 
         const ScopedDeviceSetter scoped_device_setter(Device::XPU, index);
@@ -137,9 +98,8 @@ namespace ctranslate2 {
         if (_device_bytes > _reported_bytes + (size_t(256) << 20)) {
           _reported_bytes = _device_bytes;
           spdlog::debug("XPU device memory high-water mark: {} MB ({} MB cached),"
-                        " {} fresh allocations, {} reuses ({} from a single-block list)",
-                        _device_bytes >> 20, _cached_bytes >> 20,
-                        _fresh, _reuses, _shallow_reuses);
+                        " {} fresh allocations, {} reuses",
+                        _device_bytes >> 20, _cached_bytes >> 20, _fresh, _reuses);
         }
         return ptr;
       }
@@ -153,8 +113,6 @@ namespace ctranslate2 {
           auto it = _allocations.find(ptr);
           if (it == _allocations.end())
             return;  // Not ours; nothing sensible to do.
-          if (no_reuse())
-            return;  // Deliberately leaked - see no_reuse().
           _free_blocks[it->second].push_back(ptr);
           _cached_bytes += it->second.second;
           over_budget = _cached_bytes > max_cached_bytes;
@@ -248,7 +206,6 @@ namespace ctranslate2 {
       // than CT2_XPU_SYNC, which waits after every launch.
       size_t _reuses = 0;
       size_t _fresh = 0;
-      size_t _shallow_reuses = 0;
     };
 
   }

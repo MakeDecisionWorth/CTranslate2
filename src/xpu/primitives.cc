@@ -383,12 +383,10 @@ namespace ctranslate2 {
         b_stride[i] = b_stride[i + 1] * dims[perm[i + 1]];
       }
 
-      size_t shape[Rank];
       size_t perm_b_stride[Rank];
       size_t src_stride[Rank];
       dim_t total = 1;
       for (int i = 0; i < Rank; ++i) {
-        shape[i] = static_cast<size_t>(dims[i]);
         perm_b_stride[i] = static_cast<size_t>(b_stride[perm_ind[i]]);
         src_stride[i] = static_cast<size_t>(a_stride[i]);
         total *= dims[i];
@@ -401,14 +399,15 @@ namespace ctranslate2 {
       SYCL_CHECK(get_queue().parallel_for(
                    ::sycl::range<1>(static_cast<size_t>(total)),
                    [=](::sycl::id<1> idx) {
-                     size_t rem = static_cast<size_t>(idx[0]);
+                     // Each work-item reads its own element of a, which is contiguous, and
+                     // finds where that element goes in b.
+                     const size_t src = static_cast<size_t>(idx[0]);
+                     size_t rem = src;
                      size_t dst = 0;
-                     size_t src = 0;
                      for (int d = 0; d < Rank; ++d) {
                        const size_t coord = rem / src_stride[d];
                        rem -= coord * src_stride[d];
                        dst += coord * perm_b_stride[d];
-                       src += coord * src_stride[d];
                      }
                      out[dst] = in[src];
                    }));

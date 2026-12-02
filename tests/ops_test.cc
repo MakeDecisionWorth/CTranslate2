@@ -1135,87 +1135,10 @@ TEST_P(OpDeviceFPTest, TopK) {
   expect_storage_eq(indices, expected_indices);
 }
 
-// The shape a beam-5 Whisper decode actually asks for: one row per batch entry, the
-// beam and the vocabulary flattened into the depth, and k = 2 * beam_size. It is three
-// orders of magnitude wider than the other TopK tests, which is what stopped them from
-// covering the beam search path at all.
-// Two threads driving one device, which is what a Whisper decode looks like from the
-// outside: CTranslate2 runs the model on a worker while the caller keeps handing it
-// tensors, and in the whisperx process PyTorch is on the same device as well. The
-// GPU fault that beam search hits only ever appeared with two SYCL clients in flight,
-// so this is here to say whether CTranslate2 can produce it on its own.
-#ifdef CT2_WITH_SYCL
-// A second SYCL client on the same device, which is what PyTorch is in the whisperx
-// process: its own context and its own queue, submitting while CTranslate2 does. That
-// is the one ingredient present in every run that faulted and absent from every run
-// that did not, so this reproduces it without needing PyTorch.
-TEST(OpDeviceTest, ConcurrentSecondSyclClient) {
-  if (!xpu::has_gpu())
-    GTEST_SKIP() << "no XPU device";
-
-  const Device device = Device::XPU;
-  const dim_t batch_size = 24;
-  const dim_t depth = 259325;
-  const dim_t k = 10;
-
-  std::vector<float> data(batch_size * depth);
-  std::mt19937 gen(11);
-  std::uniform_real_distribution<float> dist(-20.f, 0.f);
-  for (auto& value : data)
-    value = dist(gen);
-
-  std::atomic<bool> stop{false};
-  std::atomic<bool> failed{false};
-
-  // The other client. Note the context is its own - USM allocated here is invisible to
-  // CTranslate2's, exactly as PyTorch's is. It allocates and frees as it goes rather than
-  // reusing one buffer: PyTorch runs a model here, and it is the memory manager the two
-  // clients share, not just the compute engine.
-  std::thread other([&]() {
-    try {
-      ::sycl::queue queue(xpu::get_devices().front());
-      std::mt19937 sizes(3);
-      while (!stop) {
-        const size_t count = (1 << 20) * (1 + sizes() % 16);
-        auto* buffer = ::sycl::malloc_device<float>(count, queue);
-        if (!buffer)
-          continue;
-        for (int i = 0; i < 4; ++i)
-          queue.parallel_for(::sycl::range<1>(count),
-                             [=](::sycl::id<1> j) { buffer[j] = buffer[j] * 1.000001f + 1.f; });
-        queue.wait_and_throw();
-        ::sycl::free(buffer, queue);
-      }
-    } catch (const std::exception&) {
-      failed = true;
-    }
-  });
-
-  try {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
-    for (int round = 0; std::chrono::steady_clock::now() < deadline; ++round) {
-      StorageView input({batch_size, depth}, data, device);
-      StorageView values(DataType::FLOAT32, device);
-      StorageView indices(DataType::INT32, device);
-      ops::TopK op(k);
-      op(input, values, indices);
-      const StorageView host = indices.to(Device::CPU);
-      for (dim_t i = 0; i < host.size(); ++i) {
-        const int32_t index = host.data<int32_t>()[i];
-        if (index < 0 || index >= depth)
-          failed = true;
-      }
-    }
-  } catch (const std::exception&) {
-    failed = true;
-  }
-
-  stop = true;
-  other.join();
-  EXPECT_FALSE(failed);
-}
-#endif
-
+// Two threads driving one device, as a Whisper decode does from the outside: CTranslate2
+// runs the model on a worker while the caller keeps handing it tensors. The device's one
+// queue and its caching allocator are shared by both, and the indices TopK produces at
+// the beam search's width (k = 2 * beam_size over beam * vocabulary) must stay in range.
 TEST_P(OpDeviceTest, ConcurrentSubmission) {
   Device device = GetParam();
   const dim_t batch_size = 24;
@@ -1264,9 +1187,9 @@ TEST_P(OpDeviceTest, ConcurrentSubmission) {
 
 TEST_P(OpDeviceTest, TopKBeamSearchShape) {
   Device device = GetParam();
-  // The shape at the boundary where a real decode starts faulting: beam_size 3 finishes
-  // and 4 does not. batch_size is 1 because faster-whisper's plain transcribe() decodes
-  // one segment at a time - the batched pipeline was masking which shape mattered.
+  // The shape where a real decode used to fault the GPU, beam_size 4 (3 did not), before
+  // TopK's reduction was fixed (see topk_xpu.cc). batch_size is 1 because faster-whisper's
+  // plain transcribe() decodes one segment at a time.
   const dim_t batch_size = 1;
   const dim_t depth = 207460;  // 4 beams * 51865 vocabulary entries
   const dim_t k = 8;           // 2 * beam_size

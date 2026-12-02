@@ -228,7 +228,9 @@ namespace ctranslate2 {
       // The first flagging GEMM ran within this step, or none flagged.
       const bool in_step = (finding.gemm_first >> 8) == 0
         || (finding.gemm_first >> 8) > _gemms_before;
-      if (in_step && _tries < step_retries() && undo && undo()) {
+      // A Final attempt that already kept a failed step carries its bad values on in the
+      // decoder state: later steps would fail again however often they are computed.
+      if (in_step && !_attempt->faulted() && _tries < step_retries() && undo && undo()) {
         ++faults_seen;
         ++_tries;
         log_detail(describe(_where, step, finding) + "; computing the step again");
@@ -260,7 +262,7 @@ namespace ctranslate2 {
       _entries.clear();
       for (const auto& pair : state) {
         const StorageView& x = pair.second;
-        _entries.emplace(pair.first, Entry{x.shape(), x.dtype(), x.device(), x.device_index(),
+        _entries.emplace(pair.first, Entry{x.shape(), x.dtype(), x.device(),
                                            x.empty() ? nullptr : x.buffer()});
       }
       _ids = ids;

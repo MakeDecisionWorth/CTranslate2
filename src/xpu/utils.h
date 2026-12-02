@@ -56,14 +56,6 @@ namespace ctranslate2 {
     void push_forced_sync();
     void pop_forced_sync();
 
-    // Set CT2_XPU_CHECK_BOUNDS=1 to make the kernels whose indices come from device
-    // memory range-check them, skip the access when it is out of range, and record the
-    // offending value here instead of faulting the GPU. The buffer is USM shared so the
-    // host can read it without synchronizing - synchronizing is what hides the race.
-    // Layout: [0] = violation count, [1] = last offending index, [2] = the bound.
-    bool check_bounds();
-    int32_t* bounds_report();
-
     // Host to device copy of the current device, staged through USM host memory and
     // complete on return. See the definition for why it is not a plain memcpy.
     void copy_from_host(void* dst, const void* src, size_t bytes);
@@ -76,8 +68,6 @@ namespace ctranslate2 {
     bool gpu_supports_float16(int device = -1);
     bool gpu_supports_bfloat16(int device = -1);
     bool gpu_supports_int8(int device = -1);
-
-    std::string device_name(int device = -1);
 
   }
 }
